@@ -9,7 +9,9 @@ COPY . ./
 RUN go mod edit -replace github.com/goccy/go-zetasql=../go-zetasql
 RUN go mod download
 
-RUN make emulator/build
+RUN --mount=type=cache,id=gomod,target=/go/pkg/mod \
+    --mount=type=cache,id=gobuild,target=/root/.cache/go-build \
+    make emulator/build
 
 # Since the binary uses dynamic linking we must use the same base image as the build runtime
 FROM ghcr.io/recidiviz/go-zetasql:0.5.5-recidiviz.3 AS emulator
