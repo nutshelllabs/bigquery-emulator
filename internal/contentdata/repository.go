@@ -478,6 +478,7 @@ func (r *Repository) AddTableData(ctx context.Context, tx *connection.Tx, projec
 
 	stmt, err := tx.Tx().PrepareContext(ctx, query)
 	if err != nil {
+		logger.Logger(ctx).Error("Failure to prepare context, query: " + query)
 		return err
 	}
 

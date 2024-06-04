@@ -1752,12 +1752,13 @@ func (h *jobsInsertHandler) exportToGCS(ctx context.Context, r *jobsInsertReques
 	defer tx.RollbackIfNotCommitted()
 	extract := r.job.Configuration.Extract
 	sourceTable := extract.SourceTable
+	fmt.Println("Source table: ", sourceTable)
 	response, err := r.server.contentRepo.Query(
 		ctx,
 		tx,
 		sourceTable.ProjectId,
 		sourceTable.DatasetId,
-		fmt.Sprintf("SELECT * FROM `%s`", sourceTable.TableId),
+		fmt.Sprintf("SELECT * FROM `%s.%s.%s`", sourceTable.ProjectId, sourceTable.DatasetId, sourceTable.TableId),
 		nil,
 	)
 	if err != nil {
@@ -1835,10 +1836,14 @@ func (h *jobsInsertHandler) exportToGCSWithObject(ctx context.Context, response 
 		}
 		csvWriter := csv.NewWriter(writer)
 		var columns []string
-		for _, cell := range response.Rows[0].F {
+		columnTypes := make(map[string]string)
+		for idx, cell := range response.Rows[0].F {
 			columns = append(columns, cell.Name)
+			if idx < len(response.Schema.Fields) {
+				columnTypes[cell.Name] = response.Schema.Fields[idx].Type
+			}
 		}
-		if extract.PrintHeader == nil {
+		if extract.PrintHeader == nil || *extract.PrintHeader {
 			if err := csvWriter.Write(columns); err != nil {
 				return fmt.Errorf("failed to encode csv columns: %w", err)
 			}
@@ -1854,6 +1859,16 @@ func (h *jobsInsertHandler) exportToGCSWithObject(ctx context.Context, response 
 				if value == nil {
 					records = append(records, "")
 					continue
+				}
+				// Handle TIMESTAMP columns - convert to ISO format
+				if columnTypes[col] == "TIMESTAMP" {
+					if v, ok := value.(string); ok {
+						t, err := zetasqlite.TimeFromTimestampValue(v)
+						if err == nil {
+							records = append(records, t.Format(time.RFC3339Nano))
+							continue
+						}
+					}
 				}
 				if v, ok := value.(string); ok {
 					records = append(records, v)
@@ -1873,7 +1888,7 @@ func (h *jobsInsertHandler) exportToGCSWithObject(ctx context.Context, response 
 		if err := csvWriter.Error(); err != nil {
 			return fmt.Errorf("failed to encode csv data: %w", err)
 		}
-	case "NEWLINE_DELIMITED_JSON":
+	case "JSON", "NEWLINE_DELIMITED_JSON":
 		writer.ContentType = "application/json"
 		enc := json.NewEncoder(writer)
 		for _, row := range response.Rows {
@@ -2099,6 +2114,46 @@ func (h *jobsInsertHandler) Handle(ctx context.Context, r *jobsInsertRequest) (*
 	}
 	defer tx.RollbackIfNotCommitted()
 	hasDestinationTable := job.Configuration.Query.DestinationTable != nil
+
+	re := regexp.MustCompile(`(?s)EXPORT DATA OPTIONS\((.*?)\)\s*AS\s*`)
+	matches := re.FindStringSubmatch(job.Configuration.Query.Query)
+	var uri string
+	var header bool
+	var format string = "CSV" // default format
+
+	if len(matches) > 1 {
+		// Parse the OPTIONS parameters
+		options := matches[1]
+
+		logger.Logger(ctx).Info("Matched EXPORT DATA OPTIONS",
+			zap.String("options", options),
+		)
+
+		// Extract uri parameter
+		uriRe := regexp.MustCompile(`uri='([^']+)'`)
+		if uriMatches := uriRe.FindStringSubmatch(options); len(uriMatches) > 1 {
+			uri = strings.ReplaceAll(uriMatches[1], "*", "")
+			logger.Logger(ctx).Info("Extracted uri", zap.String("uri", uri))
+		}
+
+		// Extract format parameter (defaults to CSV if not present)
+		formatRe := regexp.MustCompile(`format='([^']+)'`)
+		if formatMatches := formatRe.FindStringSubmatch(options); len(formatMatches) > 1 {
+			format = formatMatches[1]
+			logger.Logger(ctx).Info("Extracted format", zap.String("format", format))
+		}
+
+		// Extract header parameter (defaults to false if not present)
+		headerRe := regexp.MustCompile(`header=(\w+)`)
+		if headerMatches := headerRe.FindStringSubmatch(options); len(headerMatches) > 1 {
+			header = strings.ToLower(headerMatches[1]) == "true"
+			logger.Logger(ctx).Info("Extracted header", zap.Bool("header", header))
+		}
+
+		// Remove the prefix from the query
+		job.Configuration.Query.Query = re.ReplaceAllString(job.Configuration.Query.Query, "")
+	}
+
 	startTime := time.Now()
 	response, jobErr := r.server.contentRepo.Query(
 		ctx,
@@ -2108,6 +2163,42 @@ func (h *jobsInsertHandler) Handle(ctx context.Context, r *jobsInsertRequest) (*
 		job.Configuration.Query.Query,
 		job.Configuration.Query.QueryParameters,
 	)
+
+	if len(matches) > 1 {
+		if !strings.HasPrefix(uri, gcsURIPrefix) {
+			return nil, fmt.Errorf("destination uri must start with gs://")
+		}
+		uri = strings.TrimPrefix(uri, gcsURIPrefix)
+		paths := strings.Split(uri, "/")
+		if len(paths) < 2 {
+			return nil, fmt.Errorf("unexpected gcs uri format %s", uri)
+		}
+		var opts []option.ClientOption
+		if host := os.Getenv(gcsEmulatorHostEnvName); host != "" {
+			opts = append(
+				opts,
+				option.WithEndpoint(fmt.Sprintf("%s/storage/v1/", host)),
+				option.WithoutAuthentication(),
+			)
+		}
+		client, err := storage.NewClient(ctx, opts...)
+		if err != nil {
+			return nil, err
+		}
+		extract := &bigqueryv2.JobConfigurationExtract{
+			DestinationFormat: format,
+			PrintHeader:       &[]bool{header}[0],
+		}
+		bucketName := paths[0]
+		objectPath := strings.Join(paths[1:], "/")
+		bucket := client.Bucket(bucketName)
+		_ = bucket.Create(ctx, r.project.ID, nil) // ignore "already exists" error.
+		writer := bucket.Object(objectPath).NewWriter(ctx)
+		if err := h.exportToGCSWithObject(ctx, response, extract, writer); err != nil {
+			return nil, err
+		}
+	}
+
 	endTime := time.Now()
 	if job.JobReference == nil {
 		job.JobReference = &bigqueryv2.JobReference{
@@ -3117,7 +3208,7 @@ func (h *tabledataListHandler) Handle(ctx context.Context, r *tabledataListReque
 		tx,
 		r.project.ID,
 		r.dataset.ID,
-		fmt.Sprintf("SELECT * FROM `%s`", r.table.ID),
+		fmt.Sprintf("SELECT * FROM `%s.%s.%s`", r.project.ID, r.dataset.ID, r.table.ID),
 		nil,
 	)
 	if err != nil {

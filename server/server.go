@@ -58,7 +58,7 @@ func New(storage Storage) (*Server, error) {
 		Level:             zap.NewAtomicLevelAt(zap.ErrorLevel),
 		Development:       false,
 		Encoding:          "console",
-		DisableStacktrace: true,
+		DisableStacktrace: false,
 		EncoderConfig:     zap.NewDevelopmentEncoderConfig(),
 		OutputPaths:       []string{"stderr"},
 		ErrorOutputPaths:  []string{"stderr"},
@@ -218,7 +218,7 @@ func (s *Server) Serve(ctx context.Context, httpAddr, grpcAddr string) error {
 		Handler:      s.Handler,
 		Addr:         httpAddr,
 		WriteTimeout: 5 * time.Minute,
-		ReadTimeout:  15 * time.Second,
+		ReadTimeout:  5 * time.Minute,
 	}
 	s.httpServer = httpServer
 

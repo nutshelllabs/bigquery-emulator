@@ -15,16 +15,15 @@ import (
 )
 
 type option struct {
-	Project      string           `description:"specify the project name" long:"project" env:"BIGQUERY_EMULATOR_PROJECT"`
-	Dataset      string           `description:"specify the dataset name" long:"dataset" env:"BIGQUERY_EMULATOR_DATASET"`
+	Project      string           `description:"specify the project name" long:"project"`
+	Dataset      string           `description:"specify the dataset name" long:"dataset"`
 	Host         string           `description:"specify the host" long:"host" default:"0.0.0.0"`
 	HTTPPort     uint16           `description:"specify the http port number. this port used by bigquery api" long:"port" default:"9050"`
 	GRPCPort     uint16           `description:"specify the grpc port number. this port used by bigquery storage api" long:"grpc-port" default:"9060"`
 	LogLevel     server.LogLevel  `description:"specify the log level (debug/info/warn/error)" long:"log-level" default:"error"`
 	LogFormat    server.LogFormat `description:"specify the log format (console/json)" long:"log-format" default:"console"`
-	Database     string           `description:"specify the database file, use :memory: for in-memory storage. if not specified, it will be a temp file" long:"database"`
+	Database     string           `description:"specify the database file if required. if not specified, it will be on memory" long:"database"`
 	DataFromYAML string           `description:"specify the path to the YAML file that contains the initial data" long:"data-from-yaml"`
-	DataFromJSON string           `description:"specify the path to the JSON file that contains the initial data (faster for large, multi-megabyte files)" long:"data-from-json"`
 	Version      bool             `description:"print version" long:"version" short:"v"`
 }
 
@@ -80,10 +79,8 @@ func runServer(args []string, opt option) error {
 		return fmt.Errorf("the required flag --project was not specified")
 	}
 	var db server.Storage
-	if opt.Database == ":memory:" {
+	if opt.Database == "" {
 		db = server.MemoryStorage
-	} else if opt.Database == "" {
-		db = server.TempStorage
 	} else {
 		db = server.Storage(fmt.Sprintf("file:%s?cache=shared", opt.Database))
 	}
@@ -109,12 +106,6 @@ func runServer(args []string, opt option) error {
 	}
 	if opt.DataFromYAML != "" {
 		if err := bqServer.Load(server.YAMLSource(opt.DataFromYAML)); err != nil {
-			return err
-		}
-	}
-
-	if opt.DataFromJSON != "" {
-		if err := bqServer.Load(server.JSONSource(opt.DataFromJSON)); err != nil {
 			return err
 		}
 	}
