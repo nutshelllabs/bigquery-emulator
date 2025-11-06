@@ -20,8 +20,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/goccy/bigquery-emulator/internal/contentdata"
-
 	"cloud.google.com/go/storage"
 	"github.com/goccy/go-json"
 	"github.com/goccy/go-zetasqlite"
@@ -2156,6 +2154,42 @@ func (h *jobsInsertHandler) Handle(ctx context.Context, r *jobsInsertRequest) (*
 	}
 
 	startTime := time.Now()
+
+	// replace all external queries
+	externalQueryRe := regexp.MustCompile(`EXTERNAL_QUERY\s*\(\s*'[^,']+'\s*,\s*'''([\s\S]*?)'''\s*\)`)
+
+	for {
+		match := externalQueryRe.FindStringSubmatch(job.Configuration.Query.Query)
+		if len(match) == 0 {
+			break
+		}
+
+		// Extract the inner query
+		innerQuery := match[1]
+		logger.Logger(ctx).Info(
+			"Extracted EXTERNAL_QUERY",
+			zap.String("query", innerQuery),
+		)
+
+		// Generate a dynamic replacement string (e.g., based on inner query or index)
+		tableRef, err := populateTempTableWithExternalQueryData(ctx, tx, r, innerQuery)
+		if err != nil {
+			return nil, fmt.Errorf("failed to execute external query: %w", err)
+		}
+
+		// Replace the first occurrence of the match
+		job.Configuration.Query.Query = externalQueryRe.ReplaceAllStringFunc(job.Configuration.Query.Query, func(m string) string {
+			return strings.Replace(m, match[0],
+				fmt.Sprintf("`%s.%s.%s`", tableRef.ProjectId, tableRef.DatasetId, tableRef.TableId),
+				1)
+		})
+
+		logger.Logger(ctx).Info(
+			"Query after EXTERNAL_QUERY replacement",
+			zap.String("query", job.Configuration.Query.Query),
+		)
+	}
+
 	response, jobErr := r.server.contentRepo.Query(
 		ctx,
 		tx,
@@ -2164,6 +2198,9 @@ func (h *jobsInsertHandler) Handle(ctx context.Context, r *jobsInsertRequest) (*
 		job.Configuration.Query.Query,
 		job.Configuration.Query.QueryParameters,
 	)
+	if jobErr != nil {
+		return nil, fmt.Errorf("failed to query: %w", jobErr)
+	}
 
 	if len(matches) > 1 {
 		if !strings.HasPrefix(uri, gcsURIPrefix) {
@@ -2299,6 +2336,150 @@ func (h *jobsInsertHandler) Handle(ctx context.Context, r *jobsInsertRequest) (*
 	}
 
 	return job, nil
+}
+
+func populateTempTableWithExternalQueryData(ctx context.Context, tx *connection.Tx, r *jobsInsertRequest, query string) (*bigqueryv2.TableReference, error) {
+	databasePath := os.Getenv("SPANNER_DATABASE_PATH")
+
+	spannerCtx := context.Background()
+	client, err := spanner.NewClient(spannerCtx, databasePath)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create Spanner client: %v", err)
+	}
+	defer client.Close()
+
+	stmt := spanner.Statement{SQL: query}
+	iter := client.Single().Query(spannerCtx, stmt)
+	defer iter.Stop()
+
+	projectID := r.project.ID
+	datasetID := "spanner_external_query"
+	tableID := randomID()
+	tableDef, err := tableDefFromSpannerQueryResponse(tableID, iter)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read table: %w", err)
+	}
+	tableDef.SetupMetadata(projectID, datasetID)
+
+	logger.Logger(ctx).Info(
+		"Produced external query result",
+		zap.String("result", fmt.Sprintf("%+v", tableDef)),
+	)
+
+	table := metadata.NewTable(r.server.metaRepo, projectID, datasetID, tableID, tableDef.Metadata)
+	dataset := metadata.NewDataset(
+		r.server.metaRepo,
+		projectID,
+		datasetID,
+		&bigqueryv2.Dataset{
+			Id: fmt.Sprintf("%s:%s", projectID, datasetID),
+			DatasetReference: &bigqueryv2.DatasetReference{
+				ProjectId: projectID,
+				DatasetId: datasetID,
+			},
+		},
+		[]*metadata.Table{table},
+		nil,
+		nil,
+	)
+	if r.project.Dataset(datasetID) == nil {
+		if err := r.project.AddDataset(ctx, tx.Tx(), dataset); err != nil {
+			return nil, err
+		}
+	}
+	if err := r.server.metaRepo.AddTable(ctx, tx.Tx(), table); err != nil {
+		return nil, err
+	}
+	if err := r.server.contentRepo.CreateTable(ctx, tx, tableDef.ToBigqueryV2(projectID, datasetID)); err != nil {
+		return nil, err
+	}
+	if err := r.server.contentRepo.AddTableData(ctx, tx, projectID, datasetID, tableDef); err != nil {
+		return nil, fmt.Errorf("failed to add external query data: %w", err)
+	}
+
+	return &bigqueryv2.TableReference{
+		ProjectId: projectID,
+		DatasetId: datasetID,
+		TableId:   tableID,
+	}, nil
+}
+
+func tableDefFromSpannerQueryResponse(tableID string, iter *spanner.RowIterator) (*types.Table, error) {
+	data := types.Data{}
+	// Process the results.
+	for {
+		row, err := iter.Next()
+		if errors.Is(err, iterator.Done) {
+			break
+		}
+		if err != nil {
+			return nil, fmt.Errorf("failed to iterate over results: %w", err)
+		}
+
+		rowData := make(map[string]interface{})
+		for i := 0; i < row.Size(); i++ {
+			rowData[row.ColumnName(i)] = getGenericValue(row.ColumnValue(i))
+		}
+		data = append(data, rowData)
+	}
+
+	columns := []*types.Column{}
+	for _, field := range iter.Metadata.RowType.Fields {
+		column := types.NewColumn(field.Name, fromSpannerType(field.Type))
+		if field.Type.Code == spannerpb.TypeCode_ARRAY {
+			column.Type = fromSpannerType(field.Type.ArrayElementType)
+			column.Mode = types.RepeatedMode
+		}
+		// TODO support structs
+		columns = append(columns, column)
+	}
+	return types.NewTable(tableID, columns, data), nil
+}
+
+func getGenericValue(v *structpb.Value) interface{} {
+	switch x := v.GetKind().(type) {
+	case *structpb.Value_NumberValue:
+		return x.NumberValue
+	case *structpb.Value_BoolValue:
+		return x.BoolValue
+	case *structpb.Value_StringValue:
+		return x.StringValue
+	case *structpb.Value_ListValue:
+		return x.ListValue
+	default:
+		return nil
+	}
+}
+
+func fromSpannerType(spannerType *spannerpb.Type) types.Type {
+	switch spannerType.Code {
+	case spannerpb.TypeCode_BOOL:
+		return types.BOOLEAN
+	case spannerpb.TypeCode_INT64:
+		return types.INT64
+	case spannerpb.TypeCode_FLOAT32:
+		return types.FLOAT
+	case spannerpb.TypeCode_FLOAT64:
+		return types.FLOAT64
+	case spannerpb.TypeCode_STRING:
+		return types.STRING
+	case spannerpb.TypeCode_BYTES:
+		return types.BYTES
+	case spannerpb.TypeCode_DATE:
+		return types.DATE
+	case spannerpb.TypeCode_TIMESTAMP:
+		return types.TIMESTAMP
+	case spannerpb.TypeCode_NUMERIC:
+		return types.NUMERIC
+	case spannerpb.TypeCode_JSON:
+		return types.JSON
+	case spannerpb.TypeCode_INTERVAL:
+		return types.INTERVAL
+	case spannerpb.TypeCode_ARRAY:
+		return types.ARRAY
+	default:
+		return types.STRUCT
+	}
 }
 
 func syncCatalog(ctx context.Context, server *Server, cat *zetasqlite.ChangedCatalog) error {
