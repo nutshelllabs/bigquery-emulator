@@ -6,7 +6,7 @@ WORKDIR /work
 
 COPY . ./
 
-RUN go mod edit -replace github.com/goccy/go-zetasql=../go-zetasql
+# RUN go mod edit -replace github.com/goccy/go-zetasql=../go-zetasql
 RUN go mod download
 
 RUN --mount=type=cache,id=gomod,target=/go/pkg/mod \
