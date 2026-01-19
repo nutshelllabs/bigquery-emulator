@@ -19,13 +19,17 @@ import (
 	"sync"
 	"time"
 
+	"cloud.google.com/go/spanner"
+	"cloud.google.com/go/spanner/apiv1/spannerpb"
 	"cloud.google.com/go/storage"
+	"github.com/goccy/bigquery-emulator/internal/contentdata"
 	"github.com/goccy/go-json"
 	"github.com/goccy/go-zetasqlite"
 	"go.uber.org/zap"
 	bigqueryv2 "google.golang.org/api/bigquery/v2"
 	"google.golang.org/api/iterator"
 	"google.golang.org/api/option"
+	"google.golang.org/protobuf/types/known/structpb"
 
 	"github.com/goccy/bigquery-emulator/internal/connection"
 	"github.com/goccy/bigquery-emulator/internal/logger"
@@ -2382,11 +2386,12 @@ func populateTempTableWithExternalQueryData(ctx context.Context, tx *connection.
 				DatasetId: datasetID,
 			},
 		},
-		[]*metadata.Table{table},
-		nil,
-		nil,
 	)
-	if r.project.Dataset(datasetID) == nil {
+	found, err := r.project.Dataset(ctx, datasetID)
+	if err != nil {
+		return nil, err
+	}
+	if found == nil {
 		if err := r.project.AddDataset(ctx, tx.Tx(), dataset); err != nil {
 			return nil, err
 		}
@@ -2397,7 +2402,7 @@ func populateTempTableWithExternalQueryData(ctx context.Context, tx *connection.
 	if err := r.server.contentRepo.CreateTable(ctx, tx, tableDef.ToBigqueryV2(projectID, datasetID)); err != nil {
 		return nil, err
 	}
-	if err := r.server.contentRepo.AddTableData(ctx, tx, projectID, datasetID, tableDef); err != nil {
+	if err := r.server.contentRepo.AddTableData(ctx, tx, projectID, datasetID, tableDef, false); err != nil {
 		return nil, fmt.Errorf("failed to add external query data: %w", err)
 	}
 
