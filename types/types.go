@@ -564,6 +564,11 @@ func normalizeData(v interface{}, field *bigqueryv2.TableFieldSchema) (interface
 	rv := reflect.ValueOf(v)
 	kind := rv.Kind()
 	if Mode(field.Mode) == RepeatedMode {
+		if v == nil {
+			// nil array is OK
+			return nil, nil
+		}
+
 		if kind != reflect.Slice && kind != reflect.Array {
 			return nil, fmt.Errorf("invalid value type %T for ARRAY column", v)
 		}
@@ -580,6 +585,10 @@ func normalizeData(v interface{}, field *bigqueryv2.TableFieldSchema) (interface
 		return values, nil
 	}
 	if kind == reflect.Map {
+		// JSON type should be returned as-is, not processed as STRUCT
+		if field == nil || Type(field.Type) == JSON {
+			return v, nil
+		}
 		fieldMap := map[string]*bigqueryv2.TableFieldSchema{}
 		columnNameToValueMap := map[string]interface{}{}
 		for _, f := range field.Fields {
