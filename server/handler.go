@@ -544,6 +544,9 @@ var timestampLayouts = []string{
 	"2006/01/02 15:04:05.000",
 	"2006/01/02 15:04:05",
 	"2006/01/02 15:04",
+	// Added by Nutshell: legacy formats that we believe are supported
+	"2006-01-02 15:04:05.000000",
+	"2006-01-02 15:04:05",
 }
 
 // tzOffsetRegex matches timezone offsets at the end of a string
