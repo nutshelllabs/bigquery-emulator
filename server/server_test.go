@@ -2656,6 +2656,267 @@ func TestImportWithWildcardFromGCS(t *testing.T) {
 	}
 }
 
+func TestHivePartitionedExternalTableIngestAndRefresh(t *testing.T) {
+	const (
+		projectID  = "test"
+		datasetID  = "dataset1"
+		tableID    = "hive_table"
+		publicHost = "127.0.0.1"
+		bucketName = "test-hive-bucket"
+	)
+
+	makeJSONL := func(values ...map[string]interface{}) []byte {
+		var buf bytes.Buffer
+		enc := json.NewEncoder(&buf)
+		for _, value := range values {
+			if err := enc.Encode(value); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return buf.Bytes()
+	}
+
+	ctx := context.Background()
+	bqServer, err := server.New(server.TempStorage)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := bqServer.SetProject(projectID); err != nil {
+		t.Fatal(err)
+	}
+
+	initialObjectPath := "hive/foo=123/bar=abc/data1.jsonl"
+	storageServer, err := fakestorage.NewServerWithOptions(fakestorage.Options{
+		InitialObjects: []fakestorage.Object{
+			{
+				ObjectAttrs: fakestorage.ObjectAttrs{
+					BucketName: bucketName,
+					Name:       initialObjectPath,
+				},
+				Content: makeJSONL(
+					map[string]interface{}{"id": 1, "name": "a"},
+					map[string]interface{}{"id": 2, "name": "b"},
+				),
+			},
+		},
+		PublicHost: publicHost,
+		Scheme:     "http",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	testServer := bqServer.TestServer()
+	storageServerURL := storageServer.URL()
+	u, err := url.Parse(storageServerURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	storageEmulatorHost := fmt.Sprintf("http://%s:%s", publicHost, u.Port())
+	t.Setenv("STORAGE_EMULATOR_HOST", storageEmulatorHost)
+
+	defer func() {
+		testServer.Close()
+		bqServer.Stop(ctx)
+		storageServer.Stop()
+	}()
+
+	client, err := bigquery.NewClient(
+		ctx,
+		projectID,
+		option.WithEndpoint(testServer.URL),
+		option.WithoutAuthentication(),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+
+	if err := client.Dataset(datasetID).Create(ctx, &bigquery.DatasetMetadata{}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := client.Dataset(datasetID).Table(tableID).Create(ctx, &bigquery.TableMetadata{
+		Schema: bigquery.Schema{
+			{Name: "id", Type: bigquery.IntegerFieldType},
+			{Name: "name", Type: bigquery.StringFieldType},
+			{Name: "foo", Type: bigquery.IntegerFieldType},
+			{Name: "bar", Type: bigquery.StringFieldType},
+		},
+		ExternalDataConfig: &bigquery.ExternalDataConfig{
+			SourceFormat: bigquery.JSON,
+			SourceURIs: []string{
+				fmt.Sprintf("gs://%s/hive/*", bucketName),
+			},
+			HivePartitioningOptions: &bigquery.HivePartitioningOptions{
+				Mode: bigquery.AutoHivePartitioningMode,
+			},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	type row struct {
+		ID   int64
+		Name string
+		Foo  int64
+		Bar  string
+	}
+	readRows := func(t *testing.T) []*row {
+		t.Helper()
+		query := client.Query(fmt.Sprintf("SELECT id, name, foo, bar FROM `%s.%s` ORDER BY id", datasetID, tableID))
+		it, err := query.Read(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rows := []*row{}
+		for {
+			var r row
+			if err := it.Next(&r); err != nil {
+				if errors.Is(err, iterator.Done) {
+					break
+				}
+				t.Fatal(err)
+			}
+			rows = append(rows, &r)
+		}
+		return rows
+	}
+
+	if diff := cmp.Diff([]*row{
+		{ID: 1, Name: "a", Foo: 123, Bar: "abc"},
+		{ID: 2, Name: "b", Foo: 123, Bar: "abc"},
+	}, readRows(t)); diff != "" {
+		t.Errorf("(-want +got):\n%s", diff)
+	}
+
+	storageClient, err := storage.NewClient(
+		ctx,
+		option.WithEndpoint(fmt.Sprintf("%s/storage/v1/", storageEmulatorHost)),
+		option.WithoutAuthentication(),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer storageClient.Close()
+
+	newObjectPath := "hive/foo=456/bar=def/data2.jsonl"
+	writer := storageClient.Bucket(bucketName).Object(newObjectPath).NewWriter(ctx)
+	if _, err := writer.Write(makeJSONL(
+		map[string]interface{}{"id": 3, "name": "c"},
+	)); err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	if diff := cmp.Diff([]*row{
+		{ID: 1, Name: "a", Foo: 123, Bar: "abc"},
+		{ID: 2, Name: "b", Foo: 123, Bar: "abc"},
+		{ID: 3, Name: "c", Foo: 456, Bar: "def"},
+	}, readRows(t)); diff != "" {
+		t.Errorf("(-want +got):\n%s", diff)
+	}
+
+	// Same rows again: cache should prevent duplicate ingestion of already-seen files.
+	if diff := cmp.Diff([]*row{
+		{ID: 1, Name: "a", Foo: 123, Bar: "abc"},
+		{ID: 2, Name: "b", Foo: 123, Bar: "abc"},
+		{ID: 3, Name: "c", Foo: 456, Bar: "def"},
+	}, readRows(t)); diff != "" {
+		t.Errorf("(-want +got):\n%s", diff)
+	}
+}
+
+func TestHivePartitionedExternalTableRequiresFilesInSourceURI(t *testing.T) {
+	const (
+		projectID  = "test"
+		datasetID  = "dataset1"
+		tableID    = "hive_table_requires_files"
+		publicHost = "127.0.0.1"
+		bucketName = "test-hive-requires-files-bucket"
+	)
+
+	ctx := context.Background()
+	bqServer, err := server.New(server.TempStorage)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := bqServer.SetProject(projectID); err != nil {
+		t.Fatal(err)
+	}
+
+	storageServer, err := fakestorage.NewServerWithOptions(fakestorage.Options{
+		InitialObjects: []fakestorage.Object{
+			{
+				ObjectAttrs: fakestorage.ObjectAttrs{
+					BucketName: bucketName,
+					Name:       "other/path/file.jsonl",
+				},
+				Content: []byte("{\"id\":1}\n"),
+			},
+		},
+		PublicHost: publicHost,
+		Scheme:     "http",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	testServer := bqServer.TestServer()
+	storageServerURL := storageServer.URL()
+	u, err := url.Parse(storageServerURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	storageEmulatorHost := fmt.Sprintf("http://%s:%s", publicHost, u.Port())
+	t.Setenv("STORAGE_EMULATOR_HOST", storageEmulatorHost)
+
+	defer func() {
+		testServer.Close()
+		bqServer.Stop(ctx)
+		storageServer.Stop()
+	}()
+
+	client, err := bigquery.NewClient(
+		ctx,
+		projectID,
+		option.WithEndpoint(testServer.URL),
+		option.WithoutAuthentication(),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+
+	if err := client.Dataset(datasetID).Create(ctx, &bigquery.DatasetMetadata{}); err != nil {
+		t.Fatal(err)
+	}
+
+	err = client.Dataset(datasetID).Table(tableID).Create(ctx, &bigquery.TableMetadata{
+		Schema: bigquery.Schema{
+			{Name: "id", Type: bigquery.IntegerFieldType},
+			{Name: "foo", Type: bigquery.IntegerFieldType},
+		},
+		ExternalDataConfig: &bigquery.ExternalDataConfig{
+			SourceFormat: bigquery.JSON,
+			SourceURIs: []string{
+				fmt.Sprintf("gs://%s/hive/*", bucketName),
+			},
+			HivePartitioningOptions: &bigquery.HivePartitioningOptions{
+				Mode: bigquery.AutoHivePartitioningMode,
+			},
+		},
+	})
+	if err == nil {
+		t.Fatal("expected error but got nil")
+	}
+	if !strings.Contains(err.Error(), "requires files in") {
+		t.Fatalf("expected hive source URI files validation error, got: %v", err)
+	}
+}
+
 func TestExportToGCS(t *testing.T) {
 	const (
 		projectID  = "test"
