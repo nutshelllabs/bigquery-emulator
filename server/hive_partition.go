@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"encoding/csv"
 	"errors"
 	"fmt"
 	"io"
@@ -56,8 +57,10 @@ func validateHivePartitionedExternalTable(table *bigqueryv2.Table) error {
 	if sourceFormat == "" {
 		sourceFormat = "NEWLINE_DELIMITED_JSON"
 	}
-	if sourceFormat != "NEWLINE_DELIMITED_JSON" {
-		return fmt.Errorf("hive partitioned external table only supports NEWLINE_DELIMITED_JSON source format")
+	switch sourceFormat {
+	case "NEWLINE_DELIMITED_JSON", "CSV":
+	default:
+		return fmt.Errorf("hive partitioned external table only supports NEWLINE_DELIMITED_JSON and CSV source formats")
 	}
 	return nil
 }
@@ -197,6 +200,120 @@ func convertHivePartitionValues(partitionValues map[string]string, schemaTypes m
 	return converted, nil
 }
 
+func csvDelimiter(options *bigqueryv2.CsvOptions) rune {
+	if options == nil || options.FieldDelimiter == "" {
+		return ','
+	}
+	if options.FieldDelimiter == `\t` {
+		return '\t'
+	}
+	return []rune(options.FieldDelimiter)[0]
+}
+
+func buildCSVColumnsAndHeaderMap(schema *bigqueryv2.TableSchema, header []string) ([]*types.Column, error) {
+	columnToType := map[string]types.Type{}
+	for _, field := range schema.Fields {
+		columnToType[field.Name] = types.Type(field.Type)
+	}
+	columns := []*types.Column{}
+	for _, col := range header {
+		typ, exists := columnToType[col]
+		if !exists {
+			return nil, fmt.Errorf("header column %s does not exist in schema", col)
+		}
+		columns = append(columns, &types.Column{Name: col, Type: typ})
+	}
+	return columns, nil
+}
+
+func schemaColumns(schema *bigqueryv2.TableSchema) []*types.Column {
+	columns := make([]*types.Column, 0, len(schema.Fields))
+	for _, field := range schema.Fields {
+		columns = append(columns, &types.Column{
+			Name: field.Name,
+			Type: types.Type(field.Type),
+		})
+	}
+	return columns
+}
+
+func readHivePartitionedCSVRows(
+	reader io.Reader,
+	schema *bigqueryv2.TableSchema,
+	options *bigqueryv2.CsvOptions,
+	ignoreUnknownValues bool,
+	partitionValues map[string]interface{},
+) (types.Data, error) {
+	if schema == nil || len(schema.Fields) == 0 {
+		return nil, fmt.Errorf("schema must not be empty for CSV hive partitioned data")
+	}
+	csvReader := csv.NewReader(reader)
+	csvReader.Comma = csvDelimiter(options)
+	records, err := csvReader.ReadAll()
+	if err != nil {
+		return nil, fmt.Errorf("failed to read csv: %w", err)
+	}
+	if len(records) == 0 {
+		return nil, nil
+	}
+
+	dataRows := records
+	skipLeadingRows := int64(0)
+	if options != nil {
+		skipLeadingRows = options.SkipLeadingRows
+	}
+	if skipLeadingRows > 0 {
+		if int(skipLeadingRows) >= len(dataRows) {
+			return nil, nil
+		}
+		dataRows = dataRows[skipLeadingRows:]
+	}
+	if len(dataRows) == 0 {
+		return nil, nil
+	}
+
+	columns := schemaColumns(schema)
+	if headerColumns, err := buildCSVColumnsAndHeaderMap(schema, dataRows[0]); err == nil {
+		columns = headerColumns
+		dataRows = dataRows[1:]
+	}
+	if len(dataRows) == 0 {
+		return nil, nil
+	}
+
+	allowJaggedRows := options != nil && options.AllowJaggedRows
+	data := types.Data{}
+	for _, record := range dataRows {
+		if len(record) > len(columns) {
+			if !ignoreUnknownValues {
+				return nil, fmt.Errorf("invalid column number: found broken row data: %v", record)
+			}
+			record = record[:len(columns)]
+		}
+		if len(record) < len(columns) && !allowJaggedRows {
+			return nil, fmt.Errorf("invalid column number: found broken row data: %v", record)
+		}
+
+		rowData := map[string]interface{}{}
+		for i, col := range columns {
+			if i >= len(record) {
+				rowData[col.Name] = nil
+				continue
+			}
+			converted, err := convertCSVValue(record[i], col.Type)
+			if err != nil {
+				return nil, fmt.Errorf("failed to convert value %q for column %s: %w", record[i], col.Name, err)
+			}
+			rowData[col.Name] = converted
+		}
+		for k, v := range partitionValues {
+			rowData[k] = v
+		}
+		data = append(data, rowData)
+	}
+	return data, nil
+}
+
 func readHivePartitionedJSONRows(reader io.Reader, columnMap map[string]*types.Column, partitionValues map[string]interface{}) (types.Data, error) {
 	normalizer := &uploadContentHandler{}
 	decoder := json.NewDecoder(reader)
@@ -296,7 +413,27 @@ func (s *Server) ingestHivePartitionedTable(
 			if err != nil {
 				return nil, fmt.Errorf("failed to get gcs object reader for %s: %w", object.uri, err)
 			}
-			data, readErr := readHivePartitionedJSONRows(reader, columnMap, convertedPartitionValues)
+
+			sourceFormat := strings.ToUpper(table.ExternalDataConfiguration.SourceFormat)
+			if sourceFormat == "" {
+				sourceFormat = "NEWLINE_DELIMITED_JSON"
+			}
+			var data types.Data
+			var readErr error
+			switch sourceFormat {
+			case "CSV":
+				data, readErr = readHivePartitionedCSVRows(
+					reader,
+					table.Schema,
+					table.ExternalDataConfiguration.CsvOptions,
+					table.ExternalDataConfiguration.IgnoreUnknownValues,
+					convertedPartitionValues,
+				)
+			case "NEWLINE_DELIMITED_JSON":
+				data, readErr = readHivePartitionedJSONRows(reader, columnMap, convertedPartitionValues)
+			default:
+				readErr = fmt.Errorf("unsupported source format for hive partitioning: %s", sourceFormat)
+			}
 			closeErr := reader.Close()
 			if readErr != nil {
 				return nil, fmt.Errorf("failed to read hive partitioned object %s: %w", object.uri, readErr)

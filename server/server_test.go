@@ -2917,6 +2917,159 @@ func TestHivePartitionedExternalTableRequiresFilesInSourceURI(t *testing.T) {
 	}
 }
 
+func TestHivePartitionedExternalCSVTableIngestAndRefresh(t *testing.T) {
+	const (
+		projectID  = "test"
+		datasetID  = "dataset1"
+		tableID    = "hive_csv_table"
+		publicHost = "127.0.0.1"
+		bucketName = "test-hive-csv-bucket"
+	)
+
+	ctx := context.Background()
+	bqServer, err := server.New(server.TempStorage)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := bqServer.SetProject(projectID); err != nil {
+		t.Fatal(err)
+	}
+
+	initialObjectPath := "csv/foo=11/bar=aa/data1.csv"
+	storageServer, err := fakestorage.NewServerWithOptions(fakestorage.Options{
+		InitialObjects: []fakestorage.Object{
+			{
+				ObjectAttrs: fakestorage.ObjectAttrs{
+					BucketName: bucketName,
+					Name:       initialObjectPath,
+				},
+				Content: []byte("id;name\n1;a\n2;b\n"),
+			},
+		},
+		PublicHost: publicHost,
+		Scheme:     "http",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	testServer := bqServer.TestServer()
+	storageServerURL := storageServer.URL()
+	u, err := url.Parse(storageServerURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	storageEmulatorHost := fmt.Sprintf("http://%s:%s", publicHost, u.Port())
+	t.Setenv("STORAGE_EMULATOR_HOST", storageEmulatorHost)
+
+	defer func() {
+		testServer.Close()
+		bqServer.Stop(ctx)
+		storageServer.Stop()
+	}()
+
+	client, err := bigquery.NewClient(
+		ctx,
+		projectID,
+		option.WithEndpoint(testServer.URL),
+		option.WithoutAuthentication(),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+
+	if err := client.Dataset(datasetID).Create(ctx, &bigquery.DatasetMetadata{}); err != nil {
+		t.Fatal(err)
+	}
+
+	quote := `"`
+	if err := client.Dataset(datasetID).Table(tableID).Create(ctx, &bigquery.TableMetadata{
+		Schema: bigquery.Schema{
+			{Name: "id", Type: bigquery.IntegerFieldType},
+			{Name: "name", Type: bigquery.StringFieldType},
+			{Name: "foo", Type: bigquery.IntegerFieldType},
+			{Name: "bar", Type: bigquery.StringFieldType},
+		},
+		ExternalDataConfig: &bigquery.ExternalDataConfig{
+			SourceFormat: bigquery.CSV,
+			SourceURIs: []string{
+				fmt.Sprintf("gs://%s/csv/*", bucketName),
+			},
+			HivePartitioningOptions: &bigquery.HivePartitioningOptions{
+				Mode: bigquery.AutoHivePartitioningMode,
+			},
+			Options: &bigquery.CSVOptions{
+				FieldDelimiter: ";",
+				Quote:          quote,
+			},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	type row struct {
+		ID   int64
+		Name string
+		Foo  int64
+		Bar  string
+	}
+	readRows := func(t *testing.T) []*row {
+		t.Helper()
+		query := client.Query(fmt.Sprintf("SELECT id, name, foo, bar FROM `%s.%s` ORDER BY id", datasetID, tableID))
+		it, err := query.Read(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rows := []*row{}
+		for {
+			var r row
+			if err := it.Next(&r); err != nil {
+				if errors.Is(err, iterator.Done) {
+					break
+				}
+				t.Fatal(err)
+			}
+			rows = append(rows, &r)
+		}
+		return rows
+	}
+
+	if diff := cmp.Diff([]*row{
+		{ID: 1, Name: "a", Foo: 11, Bar: "aa"},
+		{ID: 2, Name: "b", Foo: 11, Bar: "aa"},
+	}, readRows(t)); diff != "" {
+		t.Errorf("(-want +got):\n%s", diff)
+	}
+
+	storageClient, err := storage.NewClient(
+		ctx,
+		option.WithEndpoint(fmt.Sprintf("%s/storage/v1/", storageEmulatorHost)),
+		option.WithoutAuthentication(),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer storageClient.Close()
+
+	newObjectPath := "csv/foo=22/bar=bb/data2.csv"
+	writer := storageClient.Bucket(bucketName).Object(newObjectPath).NewWriter(ctx)
+	if _, err := writer.Write([]byte("id;name\n3;c\n")); err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	if diff := cmp.Diff([]*row{
+		{ID: 1, Name: "a", Foo: 11, Bar: "aa"},
+		{ID: 2, Name: "b", Foo: 11, Bar: "aa"},
+		{ID: 3, Name: "c", Foo: 22, Bar: "bb"},
+	}, readRows(t)); diff != "" {
+		t.Errorf("(-want +got):\n%s", diff)
+	}
+}
+
 func TestExportToGCS(t *testing.T) {
 	const (
 		projectID  = "test"
