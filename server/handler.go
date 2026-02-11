@@ -2113,6 +2113,9 @@ func (h *jobsInsertHandler) Handle(ctx context.Context, r *jobsInsertRequest) (*
 
 		return nil, fmt.Errorf("unspecified job configuration query")
 	}
+	if err := r.server.refreshHivePartitionedTables(ctx, r.project); err != nil {
+		return nil, fmt.Errorf("failed to refresh hive partitioned tables: %w", err)
+	}
 	conn := connectionFromContext(ctx).ConfigureScope(r.project.ID, "")
 	tx, err := conn.Begin(ctx)
 	if err != nil {
@@ -2708,6 +2711,10 @@ type jobsQueryRequest struct {
 }
 
 func (h *jobsQueryHandler) Handle(ctx context.Context, r *jobsQueryRequest) (*internaltypes.QueryResponse, error) {
+	if err := r.server.refreshHivePartitionedTables(ctx, r.project); err != nil {
+		return nil, fmt.Errorf("failed to refresh hive partitioned tables: %w", err)
+	}
+
 	var datasetID string
 	if r.queryRequest.DefaultDataset != nil {
 		datasetID = r.queryRequest.DefaultDataset.DatasetId
@@ -3445,6 +3452,7 @@ func (h *tablesDeleteHandler) Handle(ctx context.Context, r *tablesDeleteRequest
 	if err := tx.Commit(); err != nil {
 		return err
 	}
+	r.server.clearHiveTableIngestCache(r.project.ID, r.dataset.ID, r.table.ID)
 	return nil
 }
 
@@ -3548,6 +3556,9 @@ func createTableMetadata(ctx context.Context, tx *connection.Tx, server *Server,
 	table.CreationTime = now
 	table.LastModifiedTime = uint64(now)
 	table.Type = string(internaltypes.DefaultTableType) // TODO: need to handle other table types
+	if table.ExternalDataConfiguration != nil {
+		table.Type = string(internaltypes.ExternalTableType)
+	}
 	if table.View != nil {
 		table.Type = string(internaltypes.ViewTableType)
 		table.View.Query = strings.TrimRight(table.View.Query, contentdata.ViewQueryEndCutset)
@@ -3595,6 +3606,13 @@ func (h *tablesInsertHandler) Handle(ctx context.Context, r *tablesInsertRequest
 	}
 	defer tx.RollbackIfNotCommitted()
 
+	isHivePartitioned := isHivePartitionedTable(r.table)
+	if isHivePartitioned {
+		if err := validateHivePartitionedExternalTable(r.table); err != nil {
+			return nil, errInvalid(err.Error())
+		}
+	}
+
 	if r.table.View != nil {
 		schema, err := r.server.contentRepo.CreateView(ctx, tx, r.table)
 		if err != nil {
@@ -3612,12 +3630,37 @@ func (h *tablesInsertHandler) Handle(ctx context.Context, r *tablesInsertRequest
 			return nil, errInvalidQuery(err.Error())
 		}
 	}
+
+	var (
+		hiveCacheKey  string
+		ingestedFiles []string
+	)
+	if isHivePartitioned {
+		hiveCacheKey = hiveTableCacheKey(r.project.ID, r.dataset.ID, r.table.TableReference.TableId)
+		ingestedFiles, err = r.server.ingestHivePartitionedTable(
+			ctx,
+			tx,
+			r.project.ID,
+			r.dataset.ID,
+			r.table.TableReference.TableId,
+			r.table,
+			map[string]struct{}{},
+			true,
+		)
+		if err != nil {
+			return nil, errInvalid(err.Error())
+		}
+	}
+
 	table, serverErr := createTableMetadata(ctx, tx, r.server, r.project, r.dataset, r.table)
 	if serverErr != nil {
 		return nil, serverErr
 	}
 	if err := tx.Commit(); err != nil {
 		return nil, errInternalError(fmt.Errorf("failed to commit table: %w", err).Error())
+	}
+	if isHivePartitioned {
+		r.server.applyHiveIngestUpdates(hiveCacheKey, true, ingestedFiles)
 	}
 	return table, nil
 }

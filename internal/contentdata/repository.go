@@ -521,6 +521,9 @@ func (r *Repository) DeleteTables(ctx context.Context, tx *connection.Tx, projec
 			query = fmt.Sprintf("DROP MATERIALIZED VIEW `%s`", tablePath)
 		case string(internaltypes.DefaultTableType), string(internaltypes.ViewTableType):
 			query = fmt.Sprintf("DROP %s `%s`", tableContent.Type, tablePath)
+		case string(internaltypes.ExternalTableType):
+			// External tables are materialized as regular tables in zetasqlite.
+			query = fmt.Sprintf("DROP TABLE `%s`", tablePath)
 		default:
 			return fmt.Errorf("failed to delete table with unsupported table type: %s", tableContent.Type)
 		}

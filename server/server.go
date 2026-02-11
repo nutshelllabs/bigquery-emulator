@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"sync"
 	"time"
 
 	"go.uber.org/zap"
@@ -32,10 +33,16 @@ type Server struct {
 	fileCleanup  func() error
 	httpServer   *http.Server
 	grpcServer   *grpc.Server
+
+	hiveIngestedFilesMu sync.RWMutex
+	hiveIngestedFiles   map[string]map[string]struct{}
 }
 
 func New(storage Storage) (*Server, error) {
-	server := &Server{storage: storage}
+	server := &Server{
+		storage:           storage,
+		hiveIngestedFiles: map[string]map[string]struct{}{},
+	}
 	if storage == TempStorage {
 		f, err := os.CreateTemp("", "")
 		if err != nil {
