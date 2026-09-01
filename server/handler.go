@@ -842,12 +842,14 @@ func convertCSVValue(value string, colType types.Type) (interface{}, error) {
 		return nil, nil
 	}
 
+	// Clients may send either standard SQL type names or their legacy BigQuery
+	// aliases (e.g. INTEGER for INT64), so both spellings are handled here.
 	switch colType {
-	case types.INT64:
+	case types.INT64, types.INT, types.SMALLINT, types.INTEGER, types.BIGINT, types.TINYINT, types.BYTEINT:
 		return strconv.ParseInt(value, 10, 64)
-	case types.FLOAT64:
+	case types.FLOAT64, types.FLOAT, types.DOUBLE:
 		return strconv.ParseFloat(value, 64)
-	case types.BOOL:
+	case types.BOOL, types.BOOLEAN:
 		return parseBoolValue(value)
 	case types.DATE:
 		return parseAndConvertDate(value)
@@ -883,7 +885,7 @@ func (h *uploadContentHandler) Handle(ctx context.Context, r *uploadContentReque
 	// For CSV with autodetect, we need to read the file first to detect schema
 	var csvRecords [][]string
 	if load.SourceFormat == "CSV" {
-		csvRecords, err = csv.NewReader(r.reader).ReadAll()
+		csvRecords, err = readCSVRecords(r.reader, load.FieldDelimiter)
 		if err != nil {
 			return fmt.Errorf("failed to read csv: %w", err)
 		}
@@ -926,68 +928,24 @@ func (h *uploadContentHandler) Handle(ctx context.Context, r *uploadContentReque
 	if err != nil {
 		return err
 	}
-	columnToType := map[string]types.Type{}
-	for _, field := range tableContent.Schema.Fields {
-		columnToType[field.Name] = types.Type(field.Type)
-	}
 
 	sourceFormat := load.SourceFormat
 	columns := []*types.Column{}
 	data := types.Data{}
 	switch sourceFormat {
 	case "CSV":
-		// csvRecords already populated above
-		if len(csvRecords) == 1 {
-			return nil // Only header, no data
-		}
-		header := csvRecords[0]
-		var ignoreHeader bool
-		for _, col := range header {
-			if _, exists := columnToType[col]; !exists {
-				ignoreHeader = true
-				break
-			}
-			columns = append(columns, &types.Column{
-				Name: col,
-				Type: columnToType[col],
-			})
-		}
-		if ignoreHeader {
-			columns = []*types.Column{}
-			for _, field := range tableContent.Schema.Fields {
-				columns = append(columns, &types.Column{
-					Name: field.Name,
-					Type: types.Type(field.Type),
-				})
-			}
-		}
-
-		// Determine data rows, respecting SkipLeadingRows
-		// SkipLeadingRows includes the header row, so we only skip additional
-		// rows if SkipLeadingRows > 1 (header already extracted as row 0)
-		dataRows := csvRecords[1:]
-		if load.SkipLeadingRows > 1 {
-			skip := int(load.SkipLeadingRows) - 1 // -1 because header is already handled
-			if skip < len(dataRows) {
-				dataRows = dataRows[skip:]
-			}
-		}
-
-		for _, record := range dataRows {
-			rowData := map[string]interface{}{}
-			if len(record) != len(columns) {
-				return fmt.Errorf("invalid column number: found broken row data: %v", record)
-			}
-			for i := 0; i < len(record); i++ {
-				colData := record[i]
-				// Convert value based on column type
-				converted, err := convertCSVValue(colData, columns[i].Type)
-				if err != nil {
-					return fmt.Errorf("failed to convert value %q for column %s: %w", colData, columns[i].Name, err)
-				}
-				rowData[columns[i].Name] = converted
-			}
-			data = append(data, rowData)
+		columns, data, err = parseCSVRecordsWithSchema(
+			csvRecords,
+			tableContent.Schema,
+			csvParseOptions{
+				skipLeadingRows:         load.SkipLeadingRows,
+				allowJaggedRows:         load.AllowJaggedRows,
+				ignoreUnknownValues:     load.IgnoreUnknownValues,
+				headerRowAlwaysConsumed: true,
+			},
+		)
+		if err != nil {
+			return err
 		}
 	case "PARQUET":
 		b, err := io.ReadAll(r.reader)
@@ -1014,25 +972,9 @@ func (h *uploadContentHandler) Handle(ctx context.Context, r *uploadContentReque
 			data = append(data, rowData.(map[string]interface{}))
 		}
 	case "NEWLINE_DELIMITED_JSON":
-		for _, f := range tableContent.Schema.Fields {
-			columns = append(columns, &types.Column{
-				Name: f.Name,
-				Type: types.Type(f.Type),
-			})
-		}
-		columnMap := map[string]*types.Column{}
-		for _, col := range columns {
-			columnMap[col.Name] = col
-		}
-		decoder := json.NewDecoder(r.reader)
-		decoder.UseNumber()
-		for decoder.More() {
-			d := make(map[string]interface{})
-			if err := decoder.Decode(&d); err != nil {
-				return err
-			}
-			h.normalizeColumnNameForJSONData(columnMap, d)
-			data = append(data, d)
+		columns, data, err = parseJSONRowsWithSchema(r.reader, tableContent.Schema, nil)
+		if err != nil {
+			return err
 		}
 	default:
 		return fmt.Errorf("not support sourceFormat: %s", sourceFormat)
@@ -1601,71 +1543,25 @@ const (
 )
 
 func (h *jobsInsertHandler) importFromGCS(ctx context.Context, r *jobsInsertRequest) (*bigqueryv2.Job, error) {
-	var opts []option.ClientOption
-	if host := os.Getenv(gcsEmulatorHostEnvName); host != "" {
-		// When STORAGE_EMULATOR_HOST is set, the storage client automatically
-		// detects emulator mode. We only need to add JSON reads and disable auth.
-		// Using option.WithEndpoint() can cause double paths with WithJSONReads().
-		opts = append(
-			opts,
-			storage.WithJSONReads(),
-			option.WithoutAuthentication(),
-		)
-	}
-	client, err := storage.NewClient(ctx, opts...)
+	client, err := newGCSClient(ctx)
 	if err != nil {
 		return nil, err
 	}
+	defer client.Close()
 	startTime := time.Now()
 	for _, uri := range r.job.Configuration.Load.SourceUris {
-		if !strings.HasPrefix(uri, gcsURIPrefix) {
-			return nil, fmt.Errorf("load source uri must start with gs://")
+		objects, err := listGCSObjectsByURI(ctx, client, uri)
+		if err != nil {
+			return nil, fmt.Errorf("failed to resolve gcs uri %s: %w", uri, err)
 		}
-		uri = strings.TrimPrefix(uri, gcsURIPrefix)
-		paths := strings.Split(uri, "/")
-		if len(paths) < 2 {
-			return nil, fmt.Errorf("unexpected gcs uri format %s", uri)
-		}
-		bucketName := paths[0]
-		objectPath := strings.Join(paths[1:], "/")
-		switch strings.Count(objectPath, "*") {
-		case 0:
-			reader, err := client.Bucket(bucketName).Object(objectPath).NewReader(ctx)
+		for _, object := range objects {
+			reader, err := client.Bucket(object.bucket).Object(object.path).NewReader(ctx)
 			if err != nil {
-				return nil, fmt.Errorf("failed to get gcs object reader for %s: %w", uri, err)
+				return nil, fmt.Errorf("failed to get gcs object reader for %s: %w", object.uri, err)
 			}
 			if err := h.importFromGCSObject(ctx, r, reader); err != nil {
 				return nil, err
 			}
-		case 1:
-			splitPath := strings.Split(objectPath, "*")
-			prefix := splitPath[0]
-			suffix := splitPath[1]
-			query := &storage.Query{
-				Prefix: prefix,
-			}
-			query.SetAttrSelection([]string{"Name"})
-			it := client.Bucket(bucketName).Objects(ctx, query)
-			for {
-				attrs, err := it.Next()
-				if err == iterator.Done {
-					break
-				}
-				if err != nil {
-					return nil, fmt.Errorf("failed to list gcs object for %s: %w", uri, err)
-				}
-				if strings.HasSuffix(attrs.Name, suffix) {
-					reader, err := client.Bucket(bucketName).Object(attrs.Name).NewReader(ctx)
-					if err != nil {
-						return nil, fmt.Errorf("failed to get gcs object reader for %s: %w", uri, err)
-					}
-					if err := h.importFromGCSObject(ctx, r, reader); err != nil {
-						return nil, err
-					}
-				}
-			}
-		default:
-			return nil, fmt.Errorf("the number of wildcards in gcs uri must be 0 or 1")
 		}
 	}
 	endTime := time.Now()
@@ -3636,6 +3532,8 @@ func (h *tablesInsertHandler) Handle(ctx context.Context, r *tablesInsertRequest
 		ingestedFiles []string
 	)
 	if isHivePartitioned {
+		r.server.hiveIngestMu.Lock()
+		defer r.server.hiveIngestMu.Unlock()
 		hiveCacheKey = hiveTableCacheKey(r.project.ID, r.dataset.ID, r.table.TableReference.TableId)
 		ingestedFiles, err = r.server.ingestHivePartitionedTable(
 			ctx,

@@ -24,3 +24,5 @@ __pycache__
 
 # Mac files
 .DS_Store
+# Locally built emulator binary (make emulator/build)
+/bigquery-emulator
