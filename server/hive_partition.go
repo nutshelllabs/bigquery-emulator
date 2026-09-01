@@ -2,29 +2,14 @@ package server
 
 import (
 	"context"
-	"encoding/csv"
-	"errors"
 	"fmt"
-	"io"
-	"os"
-	"sort"
 	"strings"
 
-	"cloud.google.com/go/storage"
 	"github.com/goccy/bigquery-emulator/internal/connection"
 	"github.com/goccy/bigquery-emulator/internal/metadata"
 	"github.com/goccy/bigquery-emulator/types"
-	"github.com/goccy/go-json"
 	bigqueryv2 "google.golang.org/api/bigquery/v2"
-	"google.golang.org/api/iterator"
-	"google.golang.org/api/option"
 )
-
-type hiveGCSObject struct {
-	bucket string
-	path   string
-	uri    string
-}
 
 func isHivePartitionedTable(table *bigqueryv2.Table) bool {
 	return table != nil &&
@@ -53,16 +38,32 @@ func validateHivePartitionedExternalTable(table *bigqueryv2.Table) error {
 			return fmt.Errorf("hive partitioned external table source uri must start with gs://: %s", uri)
 		}
 	}
-	sourceFormat := strings.ToUpper(table.ExternalDataConfiguration.SourceFormat)
-	if sourceFormat == "" {
-		sourceFormat = "NEWLINE_DELIMITED_JSON"
+	options := table.ExternalDataConfiguration.HivePartitioningOptions
+	switch strings.ToUpper(options.Mode) {
+	case "", "AUTO", "STRINGS", "CUSTOM":
+		// Partition column types always come from the table schema, so all three
+		// modes are read the same way here.
+	default:
+		return fmt.Errorf("unsupported hive partitioning mode: %s", options.Mode)
 	}
+	if options.SourceUriPrefix != "" && !strings.HasPrefix(options.SourceUriPrefix, gcsURIPrefix) {
+		return fmt.Errorf("hive partitioning sourceUriPrefix must start with gs://: %s", options.SourceUriPrefix)
+	}
+	sourceFormat := hiveSourceFormat(table)
 	switch sourceFormat {
 	case "NEWLINE_DELIMITED_JSON", "CSV":
 	default:
 		return fmt.Errorf("hive partitioned external table only supports NEWLINE_DELIMITED_JSON and CSV source formats")
 	}
 	return nil
+}
+
+func hiveSourceFormat(table *bigqueryv2.Table) string {
+	sourceFormat := strings.ToUpper(table.ExternalDataConfiguration.SourceFormat)
+	if sourceFormat == "" {
+		return "NEWLINE_DELIMITED_JSON"
+	}
+	return sourceFormat
 }
 
 func hiveTableCacheKey(projectID, datasetID, tableID string) string {
@@ -82,10 +83,7 @@ func (s *Server) getHiveIngestedFiles(tableKey string) map[string]struct{} {
 func (s *Server) applyHiveIngestUpdates(tableKey string, reset bool, files []string) {
 	s.hiveIngestedFilesMu.Lock()
 	defer s.hiveIngestedFilesMu.Unlock()
-	if reset {
-		s.hiveIngestedFiles[tableKey] = map[string]struct{}{}
-	}
-	if _, exists := s.hiveIngestedFiles[tableKey]; !exists {
+	if _, exists := s.hiveIngestedFiles[tableKey]; reset || !exists {
 		s.hiveIngestedFiles[tableKey] = map[string]struct{}{}
 	}
 	for _, file := range files {
@@ -99,70 +97,26 @@ func (s *Server) clearHiveTableIngestCache(projectID, datasetID, tableID string)
 	delete(s.hiveIngestedFiles, hiveTableCacheKey(projectID, datasetID, tableID))
 }
 
-func newGCSClientForIngest(ctx context.Context) (*storage.Client, error) {
-	var opts []option.ClientOption
-	if host := os.Getenv(gcsEmulatorHostEnvName); host != "" {
-		opts = append(
-			opts,
-			storage.WithJSONReads(),
-			option.WithoutAuthentication(),
-		)
+// hivePartitionPath returns the part of objectURI that encodes the partition
+// directories, i.e. everything below the configured sourceUriPrefix. When no
+// prefix is configured the whole object path is scanned, which is what BigQuery
+// does for AUTO layouts rooted at the bucket.
+func hivePartitionPath(objectURI, objectPath string, options *bigqueryv2.HivePartitioningOptions) (string, error) {
+	if options == nil || options.SourceUriPrefix == "" {
+		return objectPath, nil
 	}
-	return storage.NewClient(ctx, opts...)
-}
-
-func listHiveGCSObjectsForURI(ctx context.Context, client *storage.Client, uri string) ([]hiveGCSObject, error) {
-	if !strings.HasPrefix(uri, gcsURIPrefix) {
-		return nil, fmt.Errorf("hive partitioned external table source uri must start with gs://")
+	prefix := options.SourceUriPrefix
+	// In CUSTOM mode the prefix embeds the partition key schema, e.g.
+	// gs://bucket/path/{dt:DATE}/{country:STRING}. Everything from the first "{"
+	// on describes partition directories rather than a literal prefix.
+	if idx := strings.Index(prefix, "{"); idx >= 0 {
+		prefix = prefix[:idx]
 	}
-	trimmed := strings.TrimPrefix(uri, gcsURIPrefix)
-	parts := strings.Split(trimmed, "/")
-	if len(parts) < 2 {
-		return nil, fmt.Errorf("unexpected gcs uri format %s", uri)
+	prefix = strings.TrimSuffix(prefix, "/") + "/"
+	if !strings.HasPrefix(objectURI, prefix) {
+		return "", fmt.Errorf("object %s is not under hive partitioning sourceUriPrefix %s", objectURI, options.SourceUriPrefix)
 	}
-
-	bucketName := parts[0]
-	objectPath := strings.Join(parts[1:], "/")
-	switch strings.Count(objectPath, "*") {
-	case 0:
-		return []hiveGCSObject{{
-			bucket: bucketName,
-			path:   objectPath,
-			uri:    fmt.Sprintf("%s%s/%s", gcsURIPrefix, bucketName, objectPath),
-		}}, nil
-	case 1:
-		splitPath := strings.Split(objectPath, "*")
-		prefix := splitPath[0]
-		suffix := splitPath[1]
-		query := &storage.Query{Prefix: prefix}
-		query.SetAttrSelection([]string{"Name"})
-		it := client.Bucket(bucketName).Objects(ctx, query)
-
-		objects := []hiveGCSObject{}
-		for {
-			attrs, err := it.Next()
-			if errors.Is(err, iterator.Done) {
-				break
-			}
-			if err != nil {
-				return nil, fmt.Errorf("failed to list gcs object for %s: %w", uri, err)
-			}
-			if !strings.HasSuffix(attrs.Name, suffix) {
-				continue
-			}
-			objects = append(objects, hiveGCSObject{
-				bucket: bucketName,
-				path:   attrs.Name,
-				uri:    fmt.Sprintf("%s%s/%s", gcsURIPrefix, bucketName, attrs.Name),
-			})
-		}
-		sort.Slice(objects, func(i, j int) bool {
-			return objects[i].path < objects[j].path
-		})
-		return objects, nil
-	default:
-		return nil, fmt.Errorf("the number of wildcards in gcs uri must be 0 or 1")
-	}
+	return strings.TrimPrefix(objectURI, prefix), nil
 }
 
 func parseHivePartitionValuesFromPath(objectPath string) (map[string]string, error) {
@@ -200,159 +154,6 @@ func convertHivePartitionValues(partitionValues map[string]string, schemaTypes m
 	return converted, nil
 }
 
-func csvDelimiter(options *bigqueryv2.CsvOptions) rune {
-	if options == nil || options.FieldDelimiter == "" {
-		return ','
-	}
-	if options.FieldDelimiter == `\t` {
-		return '\t'
-	}
-	return []rune(options.FieldDelimiter)[0]
-}
-
-func buildCSVColumnsAndHeaderMap(schema *bigqueryv2.TableSchema, header []string) ([]*types.Column, error) {
-	columnToType := map[string]types.Type{}
-	for _, field := range schema.Fields {
-		columnToType[field.Name] = types.Type(field.Type)
-	}
-	columns := []*types.Column{}
-	for _, col := range header {
-		typ, exists := columnToType[col]
-		if !exists {
-			return nil, fmt.Errorf("header column %s does not exist in schema", col)
-		}
-		columns = append(columns, &types.Column{Name: col, Type: typ})
-	}
-	return columns, nil
-}
-
-func schemaColumns(schema *bigqueryv2.TableSchema) []*types.Column {
-	columns := make([]*types.Column, 0, len(schema.Fields))
-	for _, field := range schema.Fields {
-		columns = append(columns, &types.Column{
-			Name: field.Name,
-			Type: types.Type(field.Type),
-		})
-	}
-	return columns
-}
-
-func readHivePartitionedCSVRows(
-	reader io.Reader,
-	schema *bigqueryv2.TableSchema,
-	options *bigqueryv2.CsvOptions,
-	ignoreUnknownValues bool,
-	partitionValues map[string]interface{},
-) (types.Data, error) {
-	if schema == nil || len(schema.Fields) == 0 {
-		return nil, fmt.Errorf("schema must not be empty for CSV hive partitioned data")
-	}
-	csvReader := csv.NewReader(reader)
-	csvReader.Comma = csvDelimiter(options)
-	records, err := csvReader.ReadAll()
-	if err != nil {
-		return nil, fmt.Errorf("failed to read csv: %w", err)
-	}
-	if len(records) == 0 {
-		return nil, nil
-	}
-
-	dataRows := records
-	skipLeadingRows := int64(0)
-	if options != nil {
-		skipLeadingRows = options.SkipLeadingRows
-	}
-	if skipLeadingRows > 0 {
-		if int(skipLeadingRows) >= len(dataRows) {
-			return nil, nil
-		}
-		dataRows = dataRows[skipLeadingRows:]
-	}
-	if len(dataRows) == 0 {
-		return nil, nil
-	}
-
-	columns := schemaColumns(schema)
-	if headerColumns, err := buildCSVColumnsAndHeaderMap(schema, dataRows[0]); err == nil {
-		columns = headerColumns
-		dataRows = dataRows[1:]
-	}
-	if len(dataRows) == 0 {
-		return nil, nil
-	}
-
-	allowJaggedRows := options != nil && options.AllowJaggedRows
-	data := types.Data{}
-	for _, record := range dataRows {
-		if len(record) > len(columns) {
-			if !ignoreUnknownValues {
-				return nil, fmt.Errorf("invalid column number: found broken row data: %v", record)
-			}
-			record = record[:len(columns)]
-		}
-		if len(record) < len(columns) && !allowJaggedRows {
-			return nil, fmt.Errorf("invalid column number: found broken row data: %v", record)
-		}
-
-		rowData := map[string]interface{}{}
-		for i, col := range columns {
-			if i >= len(record) {
-				rowData[col.Name] = nil
-				continue
-			}
-			converted, err := convertCSVValue(record[i], col.Type)
-			if err != nil {
-				return nil, fmt.Errorf("failed to convert value %q for column %s: %w", record[i], col.Name, err)
-			}
-			rowData[col.Name] = converted
-		}
-		for k, v := range partitionValues {
-			rowData[k] = v
-		}
-		data = append(data, rowData)
-	}
-	return data, nil
-}
-
-func readHivePartitionedJSONRows(reader io.Reader, columnMap map[string]*types.Column, partitionValues map[string]interface{}) (types.Data, error) {
-	normalizer := &uploadContentHandler{}
-	decoder := json.NewDecoder(reader)
-	decoder.UseNumber()
-
-	data := types.Data{}
-	for {
-		row := map[string]interface{}{}
-		if err := decoder.Decode(&row); err != nil {
-			if errors.Is(err, io.EOF) {
-				break
-			}
-			return nil, err
-		}
-		normalizer.normalizeColumnNameForJSONData(columnMap, row)
-		for k, v := range partitionValues {
-			row[k] = v
-		}
-		data = append(data, row)
-	}
-	return data, nil
-}
-
-func hiveColumnsFromSchema(schema *bigqueryv2.TableSchema) ([]*types.Column, map[string]*types.Column, map[string]types.Type, error) {
-	if schema == nil || len(schema.Fields) == 0 {
-		return nil, nil, nil, fmt.Errorf("schema must not be empty")
-	}
-	columns := make([]*types.Column, 0, len(schema.Fields))
-	columnMap := make(map[string]*types.Column, len(schema.Fields))
-	schemaTypes := make(map[string]types.Type, len(schema.Fields))
-	for _, field := range schema.Fields {
-		column := types.NewColumnWithSchema(field)
-		columns = append(columns, column)
-		columnMap[column.Name] = column
-		schemaTypes[column.Name] = types.Type(field.Type)
-	}
-	return columns, columnMap, schemaTypes, nil
-}
-
 func (s *Server) ingestHivePartitionedTable(
 	ctx context.Context,
 	tx *connection.Tx,
@@ -370,12 +171,13 @@ func (s *Server) ingestHivePartitionedTable(
 		return nil, fmt.Errorf("tableID must not be empty")
 	}
 
-	columns, columnMap, schemaTypes, err := hiveColumnsFromSchema(table.Schema)
+	columns, _, schemaTypes, err := columnsAndTypesFromSchema(table.Schema)
 	if err != nil {
 		return nil, err
 	}
+	sourceFormat := hiveSourceFormat(table)
 
-	client, err := newGCSClientForIngest(ctx)
+	client, err := newGCSClient(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -384,9 +186,9 @@ func (s *Server) ingestHivePartitionedTable(
 	ingestedInThisRun := map[string]struct{}{}
 	ingestedFiles := []string{}
 	for _, sourceURI := range table.ExternalDataConfiguration.SourceUris {
-		objects, err := listHiveGCSObjectsForURI(ctx, client, sourceURI)
+		objects, err := listGCSObjectsByURI(ctx, client, sourceURI)
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("failed to resolve gcs uri %s: %w", sourceURI, err)
 		}
 		if requireExistingFiles && len(objects) == 0 {
 			return nil, fmt.Errorf("hive partitioned external table requires files in %s", sourceURI)
@@ -400,7 +202,11 @@ func (s *Server) ingestHivePartitionedTable(
 				continue
 			}
 
-			partitionValues, err := parseHivePartitionValuesFromPath(object.path)
+			partitionPath, err := hivePartitionPath(object.uri, object.path, table.ExternalDataConfiguration.HivePartitioningOptions)
+			if err != nil {
+				return nil, err
+			}
+			partitionValues, err := parseHivePartitionValuesFromPath(partitionPath)
 			if err != nil {
 				return nil, err
 			}
@@ -414,23 +220,27 @@ func (s *Server) ingestHivePartitionedTable(
 				return nil, fmt.Errorf("failed to get gcs object reader for %s: %w", object.uri, err)
 			}
 
-			sourceFormat := strings.ToUpper(table.ExternalDataConfiguration.SourceFormat)
-			if sourceFormat == "" {
-				sourceFormat = "NEWLINE_DELIMITED_JSON"
-			}
 			var data types.Data
 			var readErr error
 			switch sourceFormat {
 			case "CSV":
-				data, readErr = readHivePartitionedCSVRows(
-					reader,
-					table.Schema,
-					table.ExternalDataConfiguration.CsvOptions,
-					table.ExternalDataConfiguration.IgnoreUnknownValues,
-					convertedPartitionValues,
-				)
+				opts := csvParseOptions{
+					ignoreUnknownValues: table.ExternalDataConfiguration.IgnoreUnknownValues,
+					partitionValues:     convertedPartitionValues,
+				}
+				var fieldDelimiter string
+				if csvOptions := table.ExternalDataConfiguration.CsvOptions; csvOptions != nil {
+					fieldDelimiter = csvOptions.FieldDelimiter
+					opts.skipLeadingRows = csvOptions.SkipLeadingRows
+					opts.allowJaggedRows = csvOptions.AllowJaggedRows
+				}
+				var csvRecords [][]string
+				csvRecords, readErr = readCSVRecords(reader, fieldDelimiter)
+				if readErr == nil {
+					_, data, readErr = parseCSVRecordsWithSchema(csvRecords, table.Schema, opts)
+				}
 			case "NEWLINE_DELIMITED_JSON":
-				data, readErr = readHivePartitionedJSONRows(reader, columnMap, convertedPartitionValues)
+				_, data, readErr = parseJSONRowsWithSchema(reader, table.Schema, convertedPartitionValues)
 			default:
 				readErr = fmt.Errorf("unsupported source format for hive partitioning: %s", sourceFormat)
 			}
@@ -458,7 +268,16 @@ func (s *Server) ingestHivePartitionedTable(
 	return ingestedFiles, nil
 }
 
+// refreshHivePartitionedTables ingests any source objects that appeared since the
+// last refresh. It is called before every query, so newly written files become
+// visible without recreating the table.
 func (s *Server) refreshHivePartitionedTables(ctx context.Context, project *metadata.Project) error {
+	// Serialize against other refreshes and against table creation: the
+	// read-ingest-record sequence below is not atomic, so concurrent runs would
+	// otherwise ingest the same object twice.
+	s.hiveIngestMu.Lock()
+	defer s.hiveIngestMu.Unlock()
+
 	datasets, err := project.FetchDatasets(ctx)
 	if err != nil {
 		return err

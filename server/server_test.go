@@ -3070,6 +3070,131 @@ func TestHivePartitionedExternalCSVTableIngestAndRefresh(t *testing.T) {
 	}
 }
 
+// CSV files under a hive layout commonly have no header row, and the partition
+// columns only exist in the object path. Every data row must survive ingestion.
+func TestHivePartitionedExternalHeaderlessCSVTableWithSourceURIPrefix(t *testing.T) {
+	const (
+		projectID  = "test"
+		datasetID  = "dataset1"
+		tableID    = "hive_headerless_csv_table"
+		publicHost = "127.0.0.1"
+		bucketName = "test-hive-headerless-csv-bucket"
+	)
+
+	ctx := context.Background()
+	bqServer, err := server.New(server.TempStorage)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := bqServer.SetProject(projectID); err != nil {
+		t.Fatal(err)
+	}
+
+	// The "v=1" segment sits above the partition root and must not be read as a
+	// partition column, which is what sourceUriPrefix is for.
+	storageServer, err := fakestorage.NewServerWithOptions(fakestorage.Options{
+		InitialObjects: []fakestorage.Object{
+			{
+				ObjectAttrs: fakestorage.ObjectAttrs{
+					BucketName: bucketName,
+					Name:       "warehouse/v=1/foo=11/bar=aa/data1.csv",
+				},
+				Content: []byte("1,a\n2,b\n"),
+			},
+		},
+		PublicHost: publicHost,
+		Scheme:     "http",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	testServer := bqServer.TestServer()
+	u, err := url.Parse(storageServer.URL())
+	if err != nil {
+		t.Fatal(err)
+	}
+	storageEmulatorHost := fmt.Sprintf("http://%s:%s", publicHost, u.Port())
+	t.Setenv("STORAGE_EMULATOR_HOST", storageEmulatorHost)
+
+	defer func() {
+		testServer.Close()
+		bqServer.Stop(ctx)
+		storageServer.Stop()
+	}()
+
+	client, err := bigquery.NewClient(
+		ctx,
+		projectID,
+		option.WithEndpoint(testServer.URL),
+		option.WithoutAuthentication(),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+
+	if err := client.Dataset(datasetID).Create(ctx, &bigquery.DatasetMetadata{}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := client.Dataset(datasetID).Table(tableID).Create(ctx, &bigquery.TableMetadata{
+		Schema: bigquery.Schema{
+			{Name: "id", Type: bigquery.IntegerFieldType},
+			{Name: "name", Type: bigquery.StringFieldType},
+			{Name: "foo", Type: bigquery.IntegerFieldType},
+			{Name: "bar", Type: bigquery.StringFieldType},
+		},
+		ExternalDataConfig: &bigquery.ExternalDataConfig{
+			SourceFormat: bigquery.CSV,
+			SourceURIs: []string{
+				fmt.Sprintf("gs://%s/warehouse/v=1/*", bucketName),
+			},
+			HivePartitioningOptions: &bigquery.HivePartitioningOptions{
+				Mode:            bigquery.AutoHivePartitioningMode,
+				SourceURIPrefix: fmt.Sprintf("gs://%s/warehouse/v=1", bucketName),
+			},
+			Options: &bigquery.CSVOptions{FieldDelimiter: ","},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	type row struct {
+		ID   int64
+		Name string
+		Foo  int64
+		Bar  string
+	}
+	readRows := func(t *testing.T) []*row {
+		t.Helper()
+		query := client.Query(fmt.Sprintf("SELECT id, name, foo, bar FROM `%s.%s` ORDER BY id", datasetID, tableID))
+		it, err := query.Read(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rows := []*row{}
+		for {
+			var r row
+			if err := it.Next(&r); err != nil {
+				if errors.Is(err, iterator.Done) {
+					break
+				}
+				t.Fatal(err)
+			}
+			rows = append(rows, &r)
+		}
+		return rows
+	}
+
+	if diff := cmp.Diff([]*row{
+		{ID: 1, Name: "a", Foo: 11, Bar: "aa"},
+		{ID: 2, Name: "b", Foo: 11, Bar: "aa"},
+	}, readRows(t)); diff != "" {
+		t.Errorf("(-want +got):\n%s", diff)
+	}
+}
+
 func TestExportToGCS(t *testing.T) {
 	const (
 		projectID  = "test"

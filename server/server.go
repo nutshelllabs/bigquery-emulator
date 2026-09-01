@@ -34,6 +34,9 @@ type Server struct {
 	httpServer   *http.Server
 	grpcServer   *grpc.Server
 
+	// hiveIngestMu serializes hive partitioned ingestion so that two concurrent
+	// requests cannot both observe a file as un-ingested and insert it twice.
+	hiveIngestMu        sync.Mutex
 	hiveIngestedFilesMu sync.RWMutex
 	hiveIngestedFiles   map[string]map[string]struct{}
 }

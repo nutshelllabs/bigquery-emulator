@@ -1,0 +1,20 @@
+# Fake GCS backend for hive partitioned external tables.
+#
+# The emulator itself runs on the host (see the Makefile) so that a locally
+# built binary is exercised, rather than a published image.
+services:
+  fake-gcs:
+    image: fsouza/fake-gcs-server:1.49.2
+    container_name: hive-fake-gcs
+    command:
+      - -scheme=http
+      - -port=4443
+      - -public-host=localhost:4443
+      # Objects under ./data/<bucket>/... are loaded into <bucket> on startup.
+      - -data=/data
+      # In-memory backend: uploads made by the example do not dirty ./data.
+      - -backend=memory
+    volumes:
+      - ./data:/data:ro
+    ports:
+      - "127.0.0.1:4443:4443"
