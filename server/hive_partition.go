@@ -3,13 +3,37 @@ package server
 import (
 	"context"
 	"fmt"
+	"os"
 	"strings"
+	"time"
 
+	"cloud.google.com/go/storage"
 	"github.com/goccy/bigquery-emulator/internal/connection"
+	"github.com/goccy/bigquery-emulator/internal/logger"
 	"github.com/goccy/bigquery-emulator/internal/metadata"
 	"github.com/goccy/bigquery-emulator/types"
+	"go.uber.org/zap"
 	bigqueryv2 "google.golang.org/api/bigquery/v2"
 )
+
+const (
+	// gcsIngestTimeoutEnvName overrides how long a single hive ingest may spend
+	// talking to GCS, as a Go duration string (e.g. "2m").
+	gcsIngestTimeoutEnvName = "BIGQUERY_EMULATOR_GCS_TIMEOUT"
+	defaultGCSIngestTimeout = 30 * time.Second
+)
+
+// gcsIngestTimeout bounds the GCS work of one ingest. Without a bound an
+// unreachable bucket leaves the storage client retrying for minutes, and since
+// the emulator serializes requests that stalls every other caller too.
+func gcsIngestTimeout() time.Duration {
+	if v := os.Getenv(gcsIngestTimeoutEnvName); v != "" {
+		if d, err := time.ParseDuration(v); err == nil && d > 0 {
+			return d
+		}
+	}
+	return defaultGCSIngestTimeout
+}
 
 func isHivePartitionedTable(table *bigqueryv2.Table) bool {
 	return table != nil &&
@@ -154,21 +178,41 @@ func convertHivePartitionValues(partitionValues map[string]string, schemaTypes m
 	return converted, nil
 }
 
-func (s *Server) ingestHivePartitionedTable(
+// hiveObjectRows is one source object after it has been read and decoded.
+type hiveObjectRows struct {
+	uri  string
+	data types.Data
+}
+
+// hiveIngestBatch is everything an ingest read out of GCS, buffered in memory so
+// that the transaction which writes it never spans network I/O. Holding a
+// transaction open across a slow or unreachable bucket wedges the whole
+// emulator, because requests are serialized and a cancelled request closes the
+// pooled database connection for good.
+type hiveIngestBatch struct {
+	columns []*types.Column
+	objects []hiveObjectRows
+}
+
+func (b *hiveIngestBatch) ingestedURIs() []string {
+	uris := make([]string, 0, len(b.objects))
+	for _, object := range b.objects {
+		uris = append(uris, object.uri)
+	}
+	return uris
+}
+
+// fetchHivePartitionedTable reads every source object that has not been ingested
+// yet. It does all of the GCS work for an ingest and touches no database state,
+// so callers can open their transaction afterwards and keep it short.
+func fetchHivePartitionedTable(
 	ctx context.Context,
-	tx *connection.Tx,
-	projectID,
-	datasetID,
-	tableID string,
 	table *bigqueryv2.Table,
 	knownIngested map[string]struct{},
 	requireExistingFiles bool,
-) ([]string, error) {
+) (*hiveIngestBatch, error) {
 	if err := validateHivePartitionedExternalTable(table); err != nil {
 		return nil, err
-	}
-	if tableID == "" {
-		return nil, fmt.Errorf("tableID must not be empty")
 	}
 
 	columns, _, schemaTypes, err := columnsAndTypesFromSchema(table.Schema)
@@ -177,14 +221,17 @@ func (s *Server) ingestHivePartitionedTable(
 	}
 	sourceFormat := hiveSourceFormat(table)
 
+	ctx, cancel := context.WithTimeout(ctx, gcsIngestTimeout())
+	defer cancel()
+
 	client, err := newGCSClient(ctx)
 	if err != nil {
 		return nil, err
 	}
 	defer client.Close()
 
-	ingestedInThisRun := map[string]struct{}{}
-	ingestedFiles := []string{}
+	batch := &hiveIngestBatch{columns: columns}
+	seen := map[string]struct{}{}
 	for _, sourceURI := range table.ExternalDataConfiguration.SourceUris {
 		objects, err := listGCSObjectsByURI(ctx, client, sourceURI)
 		if err != nil {
@@ -198,74 +245,105 @@ func (s *Server) ingestHivePartitionedTable(
 			if _, exists := knownIngested[object.uri]; exists {
 				continue
 			}
-			if _, exists := ingestedInThisRun[object.uri]; exists {
+			if _, exists := seen[object.uri]; exists {
 				continue
 			}
+			seen[object.uri] = struct{}{}
 
-			partitionPath, err := hivePartitionPath(object.uri, object.path, table.ExternalDataConfiguration.HivePartitioningOptions)
+			data, err := readHivePartitionedObject(ctx, client, table, sourceFormat, schemaTypes, object)
 			if err != nil {
 				return nil, err
 			}
-			partitionValues, err := parseHivePartitionValuesFromPath(partitionPath)
-			if err != nil {
-				return nil, err
-			}
-			convertedPartitionValues, err := convertHivePartitionValues(partitionValues, schemaTypes)
-			if err != nil {
-				return nil, err
-			}
-
-			reader, err := client.Bucket(object.bucket).Object(object.path).NewReader(ctx)
-			if err != nil {
-				return nil, fmt.Errorf("failed to get gcs object reader for %s: %w", object.uri, err)
-			}
-
-			var data types.Data
-			var readErr error
-			switch sourceFormat {
-			case "CSV":
-				opts := csvParseOptions{
-					ignoreUnknownValues: table.ExternalDataConfiguration.IgnoreUnknownValues,
-					partitionValues:     convertedPartitionValues,
-				}
-				var fieldDelimiter string
-				if csvOptions := table.ExternalDataConfiguration.CsvOptions; csvOptions != nil {
-					fieldDelimiter = csvOptions.FieldDelimiter
-					opts.skipLeadingRows = csvOptions.SkipLeadingRows
-					opts.allowJaggedRows = csvOptions.AllowJaggedRows
-				}
-				var csvRecords [][]string
-				csvRecords, readErr = readCSVRecords(reader, fieldDelimiter)
-				if readErr == nil {
-					_, data, readErr = parseCSVRecordsWithSchema(csvRecords, table.Schema, opts)
-				}
-			case "NEWLINE_DELIMITED_JSON":
-				_, data, readErr = parseJSONRowsWithSchema(reader, table.Schema, convertedPartitionValues)
-			default:
-				readErr = fmt.Errorf("unsupported source format for hive partitioning: %s", sourceFormat)
-			}
-			closeErr := reader.Close()
-			if readErr != nil {
-				return nil, fmt.Errorf("failed to read hive partitioned object %s: %w", object.uri, readErr)
-			}
-			if closeErr != nil {
-				return nil, closeErr
-			}
-
-			tableDef := &types.Table{
-				ID:      tableID,
-				Columns: columns,
-				Data:    data,
-			}
-			if err := s.contentRepo.AddTableData(ctx, tx, projectID, datasetID, tableDef, false); err != nil {
-				return nil, err
-			}
-			ingestedInThisRun[object.uri] = struct{}{}
-			ingestedFiles = append(ingestedFiles, object.uri)
+			batch.objects = append(batch.objects, hiveObjectRows{uri: object.uri, data: data})
 		}
 	}
+	return batch, nil
+}
 
-	return ingestedFiles, nil
+func readHivePartitionedObject(
+	ctx context.Context,
+	client *storage.Client,
+	table *bigqueryv2.Table,
+	sourceFormat string,
+	schemaTypes map[string]types.Type,
+	object gcsObject,
+) (types.Data, error) {
+	partitionPath, err := hivePartitionPath(object.uri, object.path, table.ExternalDataConfiguration.HivePartitioningOptions)
+	if err != nil {
+		return nil, err
+	}
+	partitionValues, err := parseHivePartitionValuesFromPath(partitionPath)
+	if err != nil {
+		return nil, err
+	}
+	convertedPartitionValues, err := convertHivePartitionValues(partitionValues, schemaTypes)
+	if err != nil {
+		return nil, err
+	}
+
+	reader, err := gcsBucket(client, object.bucket).Object(object.path).NewReader(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("failed to get gcs object reader for %s: %w", object.uri, err)
+	}
+
+	var data types.Data
+	var readErr error
+	switch sourceFormat {
+	case "CSV":
+		opts := csvParseOptions{
+			ignoreUnknownValues: table.ExternalDataConfiguration.IgnoreUnknownValues,
+			partitionValues:     convertedPartitionValues,
+		}
+		var fieldDelimiter string
+		if csvOptions := table.ExternalDataConfiguration.CsvOptions; csvOptions != nil {
+			fieldDelimiter = csvOptions.FieldDelimiter
+			opts.skipLeadingRows = csvOptions.SkipLeadingRows
+			opts.allowJaggedRows = csvOptions.AllowJaggedRows
+		}
+		var csvRecords [][]string
+		csvRecords, readErr = readCSVRecords(reader, fieldDelimiter)
+		if readErr == nil {
+			_, data, readErr = parseCSVRecordsWithSchema(csvRecords, table.Schema, opts)
+		}
+	case "NEWLINE_DELIMITED_JSON":
+		_, data, readErr = parseJSONRowsWithSchema(reader, table.Schema, convertedPartitionValues)
+	default:
+		readErr = fmt.Errorf("unsupported source format for hive partitioning: %s", sourceFormat)
+	}
+	closeErr := reader.Close()
+	if readErr != nil {
+		return nil, fmt.Errorf("failed to read hive partitioned object %s: %w", object.uri, readErr)
+	}
+	if closeErr != nil {
+		return nil, closeErr
+	}
+	return data, nil
+}
+
+// writeHivePartitionedBatch inserts a batch read by fetchHivePartitionedTable.
+// It performs no network I/O, so the caller's transaction stays short.
+func (s *Server) writeHivePartitionedBatch(
+	ctx context.Context,
+	tx *connection.Tx,
+	projectID,
+	datasetID,
+	tableID string,
+	batch *hiveIngestBatch,
+) error {
+	if tableID == "" {
+		return fmt.Errorf("tableID must not be empty")
+	}
+	for _, object := range batch.objects {
+		tableDef := &types.Table{
+			ID:      tableID,
+			Columns: batch.columns,
+			Data:    object.data,
+		}
+		if err := s.contentRepo.AddTableData(ctx, tx, projectID, datasetID, tableDef, false); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // refreshHivePartitionedTables ingests any source objects that appeared since the
@@ -299,32 +377,38 @@ func (s *Server) refreshHivePartitionedTables(ctx context.Context, project *meta
 			tableKey := hiveTableCacheKey(project.ID, dataset.ID, tableMeta.ID)
 			knownIngested := s.getHiveIngestedFiles(tableKey)
 
+			// Read from GCS before opening a transaction, so that a slow or
+			// unreachable bucket cannot hold one open.
+			batch, err := fetchHivePartitionedTable(ctx, tableContent, knownIngested, false)
+			if err != nil {
+				// One unreadable source must not fail queries against every
+				// other table in the project. Serve what was already ingested
+				// and say why the table may be stale.
+				logger.Logger(ctx).Warn(
+					"failed to refresh hive partitioned table",
+					zap.String("table", tableKey),
+					zap.Error(err),
+				)
+				continue
+			}
+			if len(batch.objects) == 0 {
+				continue
+			}
+
 			conn := connectionFromContext(ctx).ConfigureScope(project.ID, dataset.ID)
 			tx, err := conn.Begin(ctx)
 			if err != nil {
 				return fmt.Errorf("failed to start transaction for hive table refresh: %w", err)
 			}
-
-			ingestedFiles, err := s.ingestHivePartitionedTable(
-				ctx,
-				tx,
-				project.ID,
-				dataset.ID,
-				tableMeta.ID,
-				tableContent,
-				knownIngested,
-				false,
-			)
-			if err != nil {
+			if err := s.writeHivePartitionedBatch(ctx, tx, project.ID, dataset.ID, tableMeta.ID, batch); err != nil {
 				tx.RollbackIfNotCommitted()
 				return fmt.Errorf("failed to refresh hive partitioned table %s: %w", tableKey, err)
 			}
-
 			if err := tx.Commit(); err != nil {
 				tx.RollbackIfNotCommitted()
 				return fmt.Errorf("failed to commit hive table refresh: %w", err)
 			}
-			s.applyHiveIngestUpdates(tableKey, false, ingestedFiles)
+			s.applyHiveIngestUpdates(tableKey, false, batch.ingestedURIs())
 		}
 	}
 	return nil
