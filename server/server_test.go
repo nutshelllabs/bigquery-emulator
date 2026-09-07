@@ -3195,6 +3195,118 @@ func TestHivePartitionedExternalHeaderlessCSVTableWithSourceURIPrefix(t *testing
 	}
 }
 
+// Creating a hive partitioned table that already exists must fail fast with a
+// duplicate error, without reading GCS. Reading GCS first would hold a database
+// transaction open across the network; a slow or unreachable bucket then blocks
+// every other request, and a client that gives up takes the pooled connection
+// down with it.
+func TestHivePartitionedExternalTableDuplicateCreateDoesNotTouchGCS(t *testing.T) {
+	const (
+		projectID  = "test"
+		datasetID  = "dataset1"
+		tableID    = "hive_duplicate_table"
+		publicHost = "127.0.0.1"
+		bucketName = "test-hive-duplicate-bucket"
+	)
+
+	ctx := context.Background()
+	bqServer, err := server.New(server.TempStorage)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := bqServer.SetProject(projectID); err != nil {
+		t.Fatal(err)
+	}
+
+	storageServer, err := fakestorage.NewServerWithOptions(fakestorage.Options{
+		InitialObjects: []fakestorage.Object{
+			{
+				ObjectAttrs: fakestorage.ObjectAttrs{
+					BucketName: bucketName,
+					Name:       "hive/foo=1/data.jsonl",
+				},
+				Content: []byte("{\"id\":1}\n"),
+			},
+		},
+		PublicHost: publicHost,
+		Scheme:     "http",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	testServer := bqServer.TestServer()
+	u, err := url.Parse(storageServer.URL())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("STORAGE_EMULATOR_HOST", fmt.Sprintf("http://%s:%s", publicHost, u.Port()))
+
+	storageStopped := false
+	defer func() {
+		testServer.Close()
+		bqServer.Stop(ctx)
+		if !storageStopped {
+			storageServer.Stop()
+		}
+	}()
+
+	client, err := bigquery.NewClient(
+		ctx,
+		projectID,
+		option.WithEndpoint(testServer.URL),
+		option.WithoutAuthentication(),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+
+	if err := client.Dataset(datasetID).Create(ctx, &bigquery.DatasetMetadata{}); err != nil {
+		t.Fatal(err)
+	}
+
+	metadata := &bigquery.TableMetadata{
+		Schema: bigquery.Schema{
+			{Name: "id", Type: bigquery.IntegerFieldType},
+			{Name: "foo", Type: bigquery.IntegerFieldType},
+		},
+		ExternalDataConfig: &bigquery.ExternalDataConfig{
+			SourceFormat: bigquery.JSON,
+			SourceURIs:   []string{fmt.Sprintf("gs://%s/hive/*", bucketName)},
+			HivePartitioningOptions: &bigquery.HivePartitioningOptions{
+				Mode: bigquery.AutoHivePartitioningMode,
+			},
+		},
+	}
+	if err := client.Dataset(datasetID).Table(tableID).Create(ctx, metadata); err != nil {
+		t.Fatal(err)
+	}
+
+	// With the bucket gone, a duplicate create must still be rejected as a
+	// duplicate rather than failing on (or hanging in) GCS.
+	storageServer.Stop()
+	storageStopped = true
+
+	err = client.Dataset(datasetID).Table(tableID).Create(ctx, metadata)
+	if err == nil {
+		t.Fatal("expected error but got nil")
+	}
+	var apiErr *googleapi.Error
+	if !errors.As(err, &apiErr) {
+		t.Fatalf("expected googleapi error, got %v", err)
+	}
+	if apiErr.Code != http.StatusConflict {
+		t.Errorf("expected status %d, got %d: %v", http.StatusConflict, apiErr.Code, err)
+	}
+
+	// The emulator must still answer other requests.
+	it := client.Query("SELECT 1 AS n").Read
+	if _, err := it(ctx); err != nil {
+		t.Fatalf("emulator became unusable after duplicate create: %v", err)
+	}
+}
+
 func TestExportToGCS(t *testing.T) {
 	const (
 		projectID  = "test"

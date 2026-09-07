@@ -31,6 +31,17 @@ func newGCSClient(ctx context.Context) (*storage.Client, error) {
 	return storage.NewClient(ctx, opts...)
 }
 
+// gcsMaxAttempts bounds retries on the storage client. The default retries a
+// connection error for minutes, which is far too long for an emulator that
+// consults GCS on every query.
+const gcsMaxAttempts = 3
+
+// gcsBucket returns a bucket handle that gives up quickly on an unreachable
+// bucket instead of retrying to the context deadline.
+func gcsBucket(client *storage.Client, name string) *storage.BucketHandle {
+	return client.Bucket(name).Retryer(storage.WithMaxAttempts(gcsMaxAttempts))
+}
+
 func listGCSObjectsByURI(ctx context.Context, client *storage.Client, uri string) ([]gcsObject, error) {
 	if !strings.HasPrefix(uri, gcsURIPrefix) {
 		return nil, fmt.Errorf("uri must start with gs://")
@@ -56,7 +67,7 @@ func listGCSObjectsByURI(ctx context.Context, client *storage.Client, uri string
 		suffix := splitPath[1]
 		query := &storage.Query{Prefix: prefix}
 		query.SetAttrSelection([]string{"Name"})
-		it := client.Bucket(bucketName).Objects(ctx, query)
+		it := gcsBucket(client, bucketName).Objects(ctx, query)
 
 		objects := []gcsObject{}
 		for {

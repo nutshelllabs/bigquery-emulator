@@ -3507,19 +3507,37 @@ func createTableMetadata(ctx context.Context, tx *connection.Tx, server *Server,
 }
 
 func (h *tablesInsertHandler) Handle(ctx context.Context, r *tablesInsertRequest) (*bigqueryv2.Table, *ServerError) {
+	isHivePartitioned := isHivePartitionedTable(r.table)
+
+	// A hive partitioned table reads its data from GCS. Do that before opening a
+	// transaction: a transaction held across a slow bucket blocks every other
+	// request, and a client that gives up meanwhile takes the pooled database
+	// connection down with it.
+	var hiveBatch *hiveIngestBatch
+	if isHivePartitioned {
+		if err := validateHivePartitionedExternalTable(r.table); err != nil {
+			return nil, errInvalid(err.Error())
+		}
+		// Answer a duplicate create without touching GCS at all.
+		existing, err := r.dataset.Table(ctx, r.table.TableReference.TableId)
+		if err != nil {
+			return nil, errInternalError(err.Error())
+		}
+		if existing != nil {
+			return nil, errDuplicate(fmt.Sprintf("table %s: %s", r.table.TableReference.TableId, metadata.ErrDuplicatedTable))
+		}
+		hiveBatch, err = fetchHivePartitionedTable(ctx, r.table, map[string]struct{}{}, true)
+		if err != nil {
+			return nil, errInvalid(err.Error())
+		}
+	}
+
 	conn := connectionFromContext(ctx).ConfigureScope(r.project.ID, r.dataset.ID)
 	tx, err := conn.Begin(ctx)
 	if err != nil {
 		return nil, errInternalError(err.Error())
 	}
 	defer tx.RollbackIfNotCommitted()
-
-	isHivePartitioned := isHivePartitionedTable(r.table)
-	if isHivePartitioned {
-		if err := validateHivePartitionedExternalTable(r.table); err != nil {
-			return nil, errInvalid(err.Error())
-		}
-	}
 
 	if r.table.View != nil {
 		schema, err := r.server.contentRepo.CreateView(ctx, tx, r.table)
@@ -3539,25 +3557,19 @@ func (h *tablesInsertHandler) Handle(ctx context.Context, r *tablesInsertRequest
 		}
 	}
 
-	var (
-		hiveCacheKey  string
-		ingestedFiles []string
-	)
+	var hiveCacheKey string
 	if isHivePartitioned {
 		r.server.hiveIngestMu.Lock()
 		defer r.server.hiveIngestMu.Unlock()
 		hiveCacheKey = hiveTableCacheKey(r.project.ID, r.dataset.ID, r.table.TableReference.TableId)
-		ingestedFiles, err = r.server.ingestHivePartitionedTable(
+		if err := r.server.writeHivePartitionedBatch(
 			ctx,
 			tx,
 			r.project.ID,
 			r.dataset.ID,
 			r.table.TableReference.TableId,
-			r.table,
-			map[string]struct{}{},
-			true,
-		)
-		if err != nil {
+			hiveBatch,
+		); err != nil {
 			return nil, errInvalid(err.Error())
 		}
 	}
@@ -3570,7 +3582,7 @@ func (h *tablesInsertHandler) Handle(ctx context.Context, r *tablesInsertRequest
 		return nil, errInternalError(fmt.Errorf("failed to commit table: %w", err).Error())
 	}
 	if isHivePartitioned {
-		r.server.applyHiveIngestUpdates(hiveCacheKey, true, ingestedFiles)
+		r.server.applyHiveIngestUpdates(hiveCacheKey, true, hiveBatch.ingestedURIs())
 	}
 	return table, nil
 }
