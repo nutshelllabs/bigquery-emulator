@@ -2737,11 +2737,11 @@ func TestHivePartitionedExternalTableIngestAndRefresh(t *testing.T) {
 	}
 
 	if err := client.Dataset(datasetID).Table(tableID).Create(ctx, &bigquery.TableMetadata{
+		// foo and bar are hive partition keys: they are inferred from the
+		// object paths and must not be declared here.
 		Schema: bigquery.Schema{
 			{Name: "id", Type: bigquery.IntegerFieldType},
 			{Name: "name", Type: bigquery.StringFieldType},
-			{Name: "foo", Type: bigquery.IntegerFieldType},
-			{Name: "bar", Type: bigquery.StringFieldType},
 		},
 		ExternalDataConfig: &bigquery.ExternalDataConfig{
 			SourceFormat: bigquery.JSON,
@@ -2897,7 +2897,6 @@ func TestHivePartitionedExternalTableRequiresFilesInSourceURI(t *testing.T) {
 	err = client.Dataset(datasetID).Table(tableID).Create(ctx, &bigquery.TableMetadata{
 		Schema: bigquery.Schema{
 			{Name: "id", Type: bigquery.IntegerFieldType},
-			{Name: "foo", Type: bigquery.IntegerFieldType},
 		},
 		ExternalDataConfig: &bigquery.ExternalDataConfig{
 			SourceFormat: bigquery.JSON,
@@ -2988,8 +2987,6 @@ func TestHivePartitionedExternalCSVTableIngestAndRefresh(t *testing.T) {
 		Schema: bigquery.Schema{
 			{Name: "id", Type: bigquery.IntegerFieldType},
 			{Name: "name", Type: bigquery.StringFieldType},
-			{Name: "foo", Type: bigquery.IntegerFieldType},
-			{Name: "bar", Type: bigquery.StringFieldType},
 		},
 		ExternalDataConfig: &bigquery.ExternalDataConfig{
 			SourceFormat: bigquery.CSV,
@@ -3142,8 +3139,6 @@ func TestHivePartitionedExternalHeaderlessCSVTableWithSourceURIPrefix(t *testing
 		Schema: bigquery.Schema{
 			{Name: "id", Type: bigquery.IntegerFieldType},
 			{Name: "name", Type: bigquery.StringFieldType},
-			{Name: "foo", Type: bigquery.IntegerFieldType},
-			{Name: "bar", Type: bigquery.StringFieldType},
 		},
 		ExternalDataConfig: &bigquery.ExternalDataConfig{
 			SourceFormat: bigquery.CSV,
@@ -3269,7 +3264,6 @@ func TestHivePartitionedExternalTableDuplicateCreateDoesNotTouchGCS(t *testing.T
 	metadata := &bigquery.TableMetadata{
 		Schema: bigquery.Schema{
 			{Name: "id", Type: bigquery.IntegerFieldType},
-			{Name: "foo", Type: bigquery.IntegerFieldType},
 		},
 		ExternalDataConfig: &bigquery.ExternalDataConfig{
 			SourceFormat: bigquery.JSON,
@@ -3305,6 +3299,169 @@ func TestHivePartitionedExternalTableDuplicateCreateDoesNotTouchGCS(t *testing.T
 	if _, err := it(ctx); err != nil {
 		t.Fatalf("emulator became unusable after duplicate create: %v", err)
 	}
+}
+
+// Cloud BigQuery derives hive partition columns from the object paths and
+// appends them to the table schema. A schema supplied at create time must not
+// declare them, and the created table must report the merged schema.
+func TestHivePartitionedExternalTablePartitionColumnsAreInferred(t *testing.T) {
+	const (
+		projectID  = "test"
+		datasetID  = "dataset1"
+		publicHost = "127.0.0.1"
+		bucketName = "test-hive-inferred-bucket"
+	)
+
+	ctx := context.Background()
+	bqServer, err := server.New(server.TempStorage)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := bqServer.SetProject(projectID); err != nil {
+		t.Fatal(err)
+	}
+
+	storageServer, err := fakestorage.NewServerWithOptions(fakestorage.Options{
+		InitialObjects: []fakestorage.Object{
+			{
+				ObjectAttrs: fakestorage.ObjectAttrs{
+					BucketName: bucketName,
+					Name:       "hive/dt=2024-01-01/scope_id=7/region=eu/data.jsonl",
+				},
+				Content: []byte("{\"id\":1,\"payload\":\"p\"}\n"),
+			},
+		},
+		PublicHost: publicHost,
+		Scheme:     "http",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	testServer := bqServer.TestServer()
+	u, err := url.Parse(storageServer.URL())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("STORAGE_EMULATOR_HOST", fmt.Sprintf("http://%s:%s", publicHost, u.Port()))
+
+	defer func() {
+		testServer.Close()
+		bqServer.Stop(ctx)
+		storageServer.Stop()
+	}()
+
+	client, err := bigquery.NewClient(
+		ctx,
+		projectID,
+		option.WithEndpoint(testServer.URL),
+		option.WithoutAuthentication(),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+
+	if err := client.Dataset(datasetID).Create(ctx, &bigquery.DatasetMetadata{}); err != nil {
+		t.Fatal(err)
+	}
+
+	externalConfig := func() *bigquery.ExternalDataConfig {
+		return &bigquery.ExternalDataConfig{
+			SourceFormat: bigquery.JSON,
+			SourceURIs:   []string{fmt.Sprintf("gs://%s/hive/*", bucketName)},
+			HivePartitioningOptions: &bigquery.HivePartitioningOptions{
+				Mode:            bigquery.AutoHivePartitioningMode,
+				SourceURIPrefix: fmt.Sprintf("gs://%s/hive", bucketName),
+			},
+		}
+	}
+
+	t.Run("declaring a partition column is rejected", func(t *testing.T) {
+		err := client.Dataset(datasetID).Table("hive_declared").Create(ctx, &bigquery.TableMetadata{
+			Schema: bigquery.Schema{
+				{Name: "id", Type: bigquery.IntegerFieldType},
+				{Name: "payload", Type: bigquery.StringFieldType},
+				{Name: "scope_id", Type: bigquery.IntegerFieldType},
+			},
+			ExternalDataConfig: externalConfig(),
+		})
+		if err == nil {
+			t.Fatal("expected error but got nil")
+		}
+		if !strings.Contains(err.Error(), "must not be declared in the table schema") {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if !strings.Contains(err.Error(), "scope_id") {
+			t.Fatalf("expected the error to name scope_id, got: %v", err)
+		}
+	})
+
+	t.Run("omitting them infers types and appends the columns", func(t *testing.T) {
+		tableID := "hive_inferred"
+		if err := client.Dataset(datasetID).Table(tableID).Create(ctx, &bigquery.TableMetadata{
+			Schema: bigquery.Schema{
+				{Name: "id", Type: bigquery.IntegerFieldType},
+				{Name: "payload", Type: bigquery.StringFieldType},
+			},
+			ExternalDataConfig: externalConfig(),
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		md, err := client.Dataset(datasetID).Table(tableID).Metadata(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := []string{}
+		for _, field := range md.Schema {
+			got = append(got, fmt.Sprintf("%s:%s", field.Name, field.Type))
+		}
+		want := []string{
+			"id:INTEGER",
+			"payload:STRING",
+			"dt:DATE",
+			"scope_id:INTEGER",
+			"region:STRING",
+		}
+		if diff := cmp.Diff(want, got); diff != "" {
+			t.Errorf("reported schema (-want +got):\n%s", diff)
+		}
+
+		type row struct {
+			ID      int64
+			Payload string
+			Dt      civil.Date
+			ScopeID int64 `bigquery:"scope_id"`
+			Region  string
+		}
+		it, err := client.Query(fmt.Sprintf(
+			"SELECT id, payload, dt, scope_id, region FROM `%s.%s`", datasetID, tableID,
+		)).Read(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rows := []*row{}
+		for {
+			var r row
+			if err := it.Next(&r); err != nil {
+				if errors.Is(err, iterator.Done) {
+					break
+				}
+				t.Fatal(err)
+			}
+			rows = append(rows, &r)
+		}
+		if diff := cmp.Diff([]*row{{
+			ID:      1,
+			Payload: "p",
+			Dt:      civil.Date{Year: 2024, Month: 1, Day: 1},
+			ScopeID: 7,
+			Region:  "eu",
+		}}, rows); diff != "" {
+			t.Errorf("rows (-want +got):\n%s", diff)
+		}
+	})
 }
 
 func TestExportToGCS(t *testing.T) {

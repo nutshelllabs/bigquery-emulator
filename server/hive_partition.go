@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -143,18 +145,27 @@ func hivePartitionPath(objectURI, objectPath string, options *bigqueryv2.HivePar
 	return strings.TrimPrefix(objectURI, prefix), nil
 }
 
-func parseHivePartitionValuesFromPath(objectPath string) (map[string]string, error) {
+// hivePartitionValue is one key=value directory segment of an object path.
+type hivePartitionValue struct {
+	key   string
+	value string
+}
+
+// parseHivePartitionValuesFromPath returns the key=value directory segments of
+// objectPath in path order. Order matters: it is the order in which the
+// partition columns are appended to the table schema.
+func parseHivePartitionValuesFromPath(objectPath string) ([]hivePartitionValue, error) {
 	segments := strings.Split(strings.Trim(objectPath, "/"), "/")
 	if len(segments) < 2 {
 		return nil, fmt.Errorf("failed to infer hive partition columns from object path %s", objectPath)
 	}
-	values := map[string]string{}
+	values := []hivePartitionValue{}
 	for _, segment := range segments[:len(segments)-1] {
 		idx := strings.Index(segment, "=")
 		if idx <= 0 || idx == len(segment)-1 {
 			continue
 		}
-		values[segment[:idx]] = segment[idx+1:]
+		values = append(values, hivePartitionValue{key: segment[:idx], value: segment[idx+1:]})
 	}
 	if len(values) == 0 {
 		return nil, fmt.Errorf("failed to infer hive partition columns from object path %s", objectPath)
@@ -162,20 +173,175 @@ func parseHivePartitionValuesFromPath(objectPath string) (map[string]string, err
 	return values, nil
 }
 
-func convertHivePartitionValues(partitionValues map[string]string, schemaTypes map[string]types.Type) (map[string]interface{}, error) {
+func hivePartitionKeys(values []hivePartitionValue) []string {
+	keys := make([]string, 0, len(values))
+	for _, value := range values {
+		keys = append(keys, value.key)
+	}
+	return keys
+}
+
+func convertHivePartitionValues(partitionValues []hivePartitionValue, schemaTypes map[string]types.Type) (map[string]interface{}, error) {
 	converted := map[string]interface{}{}
-	for name, raw := range partitionValues {
-		typ, exists := schemaTypes[name]
+	for _, partitionValue := range partitionValues {
+		typ, exists := schemaTypes[partitionValue.key]
 		if !exists {
-			return nil, fmt.Errorf("partition column %s is not defined in table schema", name)
+			return nil, fmt.Errorf("partition column %s is not defined in table schema", partitionValue.key)
 		}
-		value, err := convertCSVValue(raw, typ)
+		value, err := convertCSVValue(partitionValue.value, typ)
 		if err != nil {
-			return nil, fmt.Errorf("failed to convert partition value %q for column %s: %w", raw, name, err)
+			return nil, fmt.Errorf("failed to convert partition value %q for column %s: %w", partitionValue.value, partitionValue.key, err)
 		}
-		converted[name] = value
+		converted[partitionValue.key] = value
 	}
 	return converted, nil
+}
+
+// hivePartitionFieldTypes are the types Cloud BigQuery can infer for a
+// partition column, most specific first. Anything that fits none of them is a
+// STRING.
+var hivePartitionFieldTypes = []struct {
+	name  string
+	parse func(string) error
+}{
+	{name: "INTEGER", parse: func(v string) error {
+		_, err := strconv.ParseInt(v, 10, 64)
+		return err
+	}},
+	{name: "DATE", parse: func(v string) error {
+		_, err := parseAndConvertDate(v)
+		return err
+	}},
+	{name: "TIMESTAMP", parse: func(v string) error {
+		_, err := parseTimestampValue(v)
+		return err
+	}},
+}
+
+// inferHivePartitionFieldType picks the narrowest type that every observed
+// value of one partition key parses as. The parsers are the same ones used to
+// convert the values later, so an inferred type is always convertible.
+func inferHivePartitionFieldType(values []string) string {
+	for _, candidate := range hivePartitionFieldTypes {
+		fits := true
+		for _, value := range values {
+			if err := candidate.parse(value); err != nil {
+				fits = false
+				break
+			}
+		}
+		if fits {
+			return candidate.name
+		}
+	}
+	return "STRING"
+}
+
+// parseCustomHivePartitionFields reads the partition schema out of a CUSTOM
+// mode sourceUriPrefix, which spells out both names and types, e.g.
+// gs://bucket/path/{dt:DATE}/{country:STRING}.
+func parseCustomHivePartitionFields(sourceURIPrefix string) ([]*bigqueryv2.TableFieldSchema, error) {
+	idx := strings.Index(sourceURIPrefix, "{")
+	if idx < 0 {
+		return nil, fmt.Errorf("hive partitioning mode CUSTOM requires partition keys in sourceUriPrefix, e.g. %s/{key:STRING}", strings.TrimSuffix(sourceURIPrefix, "/"))
+	}
+	fields := []*bigqueryv2.TableFieldSchema{}
+	for _, segment := range strings.Split(strings.Trim(sourceURIPrefix[idx:], "/"), "/") {
+		if !strings.HasPrefix(segment, "{") || !strings.HasSuffix(segment, "}") {
+			return nil, fmt.Errorf("unexpected hive partition key %q in sourceUriPrefix, want {key:TYPE}", segment)
+		}
+		key, typ, found := strings.Cut(strings.TrimSuffix(strings.TrimPrefix(segment, "{"), "}"), ":")
+		if !found || key == "" || typ == "" {
+			return nil, fmt.Errorf("unexpected hive partition key %q in sourceUriPrefix, want {key:TYPE}", segment)
+		}
+		typ = strings.ToUpper(typ)
+		switch typ {
+		case "STRING", "INTEGER", "INT64", "DATE", "TIMESTAMP":
+		default:
+			return nil, fmt.Errorf("unsupported hive partition key type %s for column %s", typ, key)
+		}
+		fields = append(fields, &bigqueryv2.TableFieldSchema{Name: key, Type: typ})
+	}
+	return fields, nil
+}
+
+// inferHivePartitionFields derives the partition columns that Cloud BigQuery
+// would add to the table schema. AUTO infers each type from the observed
+// values, STRINGS makes them all STRING, and CUSTOM takes names and types from
+// sourceUriPrefix. Every object must carry the same keys in the same order.
+func inferHivePartitionFields(table *bigqueryv2.Table, objectValues [][]hivePartitionValue) ([]*bigqueryv2.TableFieldSchema, error) {
+	if len(objectValues) == 0 {
+		return nil, fmt.Errorf("cannot infer hive partition columns without any source object")
+	}
+	keys := hivePartitionKeys(objectValues[0])
+	for _, values := range objectValues[1:] {
+		if got := hivePartitionKeys(values); !slices.Equal(got, keys) {
+			return nil, fmt.Errorf(
+				"inconsistent hive partition layout: expected partition keys [%s] but found [%s]",
+				strings.Join(keys, ", "), strings.Join(got, ", "),
+			)
+		}
+	}
+
+	options := table.ExternalDataConfiguration.HivePartitioningOptions
+	if strings.ToUpper(options.Mode) == "CUSTOM" {
+		fields, err := parseCustomHivePartitionFields(options.SourceUriPrefix)
+		if err != nil {
+			return nil, err
+		}
+		declared := make([]string, 0, len(fields))
+		for _, field := range fields {
+			declared = append(declared, field.Name)
+		}
+		if !slices.Equal(declared, keys) {
+			return nil, fmt.Errorf(
+				"hive partition keys in sourceUriPrefix [%s] do not match the object layout [%s]",
+				strings.Join(declared, ", "), strings.Join(keys, ", "),
+			)
+		}
+		return fields, nil
+	}
+
+	stringsMode := strings.ToUpper(options.Mode) == "STRINGS"
+	fields := make([]*bigqueryv2.TableFieldSchema, 0, len(keys))
+	for i, key := range keys {
+		typ := "STRING"
+		if !stringsMode {
+			observed := make([]string, 0, len(objectValues))
+			for _, values := range objectValues {
+				observed = append(observed, values[i].value)
+			}
+			typ = inferHivePartitionFieldType(observed)
+		}
+		fields = append(fields, &bigqueryv2.TableFieldSchema{Name: key, Type: typ})
+	}
+	return fields, nil
+}
+
+// schemaWithHivePartitionFields appends the inferred partition columns to the
+// schema supplied at create time. Cloud BigQuery derives these columns itself,
+// so a schema that already declares one is rejected rather than merged.
+func schemaWithHivePartitionFields(schema *bigqueryv2.TableSchema, fields []*bigqueryv2.TableFieldSchema) (*bigqueryv2.TableSchema, error) {
+	declared := map[string]string{}
+	for _, field := range schema.Fields {
+		declared[strings.ToLower(field.Name)] = field.Name
+	}
+	conflicts := []string{}
+	for _, field := range fields {
+		if name, exists := declared[strings.ToLower(field.Name)]; exists {
+			conflicts = append(conflicts, name)
+		}
+	}
+	if len(conflicts) > 0 {
+		return nil, fmt.Errorf(
+			"hive partition column(s) [%s] must not be declared in the table schema: they are inferred from the source URI layout",
+			strings.Join(conflicts, ", "),
+		)
+	}
+	merged := &bigqueryv2.TableSchema{Fields: make([]*bigqueryv2.TableFieldSchema, 0, len(schema.Fields)+len(fields))}
+	merged.Fields = append(merged.Fields, schema.Fields...)
+	merged.Fields = append(merged.Fields, fields...)
+	return merged, nil
 }
 
 // hiveObjectRows is one source object after it has been read and decoded.
@@ -190,6 +356,10 @@ type hiveObjectRows struct {
 // emulator, because requests are serialized and a cancelled request closes the
 // pooled database connection for good.
 type hiveIngestBatch struct {
+	// schema is the effective table schema. When partition columns were
+	// inferred it is the supplied schema plus those columns, which is what the
+	// table is created with and what tables.get reports.
+	schema  *bigqueryv2.TableSchema
 	columns []*types.Column
 	objects []hiveObjectRows
 }
@@ -202,21 +372,27 @@ func (b *hiveIngestBatch) ingestedURIs() []string {
 	return uris
 }
 
+type hiveFetchOptions struct {
+	knownIngested        map[string]struct{}
+	requireExistingFiles bool
+
+	// inferPartitionColumns derives the partition columns from the source
+	// layout and appends them to the schema, rejecting a schema that already
+	// declares one. This is what Cloud BigQuery does at create time. A later
+	// refresh reads a stored schema that already carries those columns, so it
+	// leaves the schema alone.
+	inferPartitionColumns bool
+}
+
 // fetchHivePartitionedTable reads every source object that has not been ingested
 // yet. It does all of the GCS work for an ingest and touches no database state,
 // so callers can open their transaction afterwards and keep it short.
 func fetchHivePartitionedTable(
 	ctx context.Context,
 	table *bigqueryv2.Table,
-	knownIngested map[string]struct{},
-	requireExistingFiles bool,
+	opts hiveFetchOptions,
 ) (*hiveIngestBatch, error) {
 	if err := validateHivePartitionedExternalTable(table); err != nil {
-		return nil, err
-	}
-
-	columns, _, schemaTypes, err := columnsAndTypesFromSchema(table.Schema)
-	if err != nil {
 		return nil, err
 	}
 	sourceFormat := hiveSourceFormat(table)
@@ -230,32 +406,72 @@ func fetchHivePartitionedTable(
 	}
 	defer client.Close()
 
-	batch := &hiveIngestBatch{columns: columns}
-	seen := map[string]struct{}{}
+	// List first: the partition columns are a property of the layout, so they
+	// have to be known before any object can be decoded against the schema.
+	type pendingObject struct {
+		object gcsObject
+		values []hivePartitionValue
+	}
+	var (
+		pending      []pendingObject
+		objectValues [][]hivePartitionValue
+		seen         = map[string]struct{}{}
+	)
 	for _, sourceURI := range table.ExternalDataConfiguration.SourceUris {
 		objects, err := listGCSObjectsByURI(ctx, client, sourceURI)
 		if err != nil {
 			return nil, fmt.Errorf("failed to resolve gcs uri %s: %w", sourceURI, err)
 		}
-		if requireExistingFiles && len(objects) == 0 {
+		if opts.requireExistingFiles && len(objects) == 0 {
 			return nil, fmt.Errorf("hive partitioned external table requires files in %s", sourceURI)
 		}
-
 		for _, object := range objects {
-			if _, exists := knownIngested[object.uri]; exists {
-				continue
-			}
 			if _, exists := seen[object.uri]; exists {
 				continue
 			}
 			seen[object.uri] = struct{}{}
 
-			data, err := readHivePartitionedObject(ctx, client, table, sourceFormat, schemaTypes, object)
+			partitionPath, err := hivePartitionPath(object.uri, object.path, table.ExternalDataConfiguration.HivePartitioningOptions)
 			if err != nil {
 				return nil, err
 			}
-			batch.objects = append(batch.objects, hiveObjectRows{uri: object.uri, data: data})
+			values, err := parseHivePartitionValuesFromPath(partitionPath)
+			if err != nil {
+				return nil, err
+			}
+			// Every object informs the inferred layout, even one already
+			// ingested, so that a refresh cannot change the column types.
+			objectValues = append(objectValues, values)
+			if _, exists := opts.knownIngested[object.uri]; exists {
+				continue
+			}
+			pending = append(pending, pendingObject{object: object, values: values})
 		}
+	}
+
+	schema := table.Schema
+	if opts.inferPartitionColumns {
+		fields, err := inferHivePartitionFields(table, objectValues)
+		if err != nil {
+			return nil, err
+		}
+		if schema, err = schemaWithHivePartitionFields(schema, fields); err != nil {
+			return nil, err
+		}
+	}
+
+	columns, _, schemaTypes, err := columnsAndTypesFromSchema(schema)
+	if err != nil {
+		return nil, err
+	}
+
+	batch := &hiveIngestBatch{schema: schema, columns: columns}
+	for _, item := range pending {
+		data, err := readHivePartitionedObject(ctx, client, table, schema, sourceFormat, schemaTypes, item)
+		if err != nil {
+			return nil, err
+		}
+		batch.objects = append(batch.objects, hiveObjectRows{uri: item.object.uri, data: data})
 	}
 	return batch, nil
 }
@@ -264,19 +480,16 @@ func readHivePartitionedObject(
 	ctx context.Context,
 	client *storage.Client,
 	table *bigqueryv2.Table,
+	schema *bigqueryv2.TableSchema,
 	sourceFormat string,
 	schemaTypes map[string]types.Type,
-	object gcsObject,
+	item struct {
+		object gcsObject
+		values []hivePartitionValue
+	},
 ) (types.Data, error) {
-	partitionPath, err := hivePartitionPath(object.uri, object.path, table.ExternalDataConfiguration.HivePartitioningOptions)
-	if err != nil {
-		return nil, err
-	}
-	partitionValues, err := parseHivePartitionValuesFromPath(partitionPath)
-	if err != nil {
-		return nil, err
-	}
-	convertedPartitionValues, err := convertHivePartitionValues(partitionValues, schemaTypes)
+	object := item.object
+	convertedPartitionValues, err := convertHivePartitionValues(item.values, schemaTypes)
 	if err != nil {
 		return nil, err
 	}
@@ -303,10 +516,10 @@ func readHivePartitionedObject(
 		var csvRecords [][]string
 		csvRecords, readErr = readCSVRecords(reader, fieldDelimiter)
 		if readErr == nil {
-			_, data, readErr = parseCSVRecordsWithSchema(csvRecords, table.Schema, opts)
+			_, data, readErr = parseCSVRecordsWithSchema(csvRecords, schema, opts)
 		}
 	case "NEWLINE_DELIMITED_JSON":
-		_, data, readErr = parseJSONRowsWithSchema(reader, table.Schema, convertedPartitionValues)
+		_, data, readErr = parseJSONRowsWithSchema(reader, schema, convertedPartitionValues)
 	default:
 		readErr = fmt.Errorf("unsupported source format for hive partitioning: %s", sourceFormat)
 	}
@@ -379,7 +592,9 @@ func (s *Server) refreshHivePartitionedTables(ctx context.Context, project *meta
 
 			// Read from GCS before opening a transaction, so that a slow or
 			// unreachable bucket cannot hold one open.
-			batch, err := fetchHivePartitionedTable(ctx, tableContent, knownIngested, false)
+			batch, err := fetchHivePartitionedTable(ctx, tableContent, hiveFetchOptions{
+				knownIngested: knownIngested,
+			})
 			if err != nil {
 				// One unreadable source must not fail queries against every
 				// other table in the project. Serve what was already ingested

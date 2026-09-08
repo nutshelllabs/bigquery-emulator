@@ -3526,10 +3526,16 @@ func (h *tablesInsertHandler) Handle(ctx context.Context, r *tablesInsertRequest
 		if existing != nil {
 			return nil, errDuplicate(fmt.Sprintf("table %s: %s", r.table.TableReference.TableId, metadata.ErrDuplicatedTable))
 		}
-		hiveBatch, err = fetchHivePartitionedTable(ctx, r.table, map[string]struct{}{}, true)
+		hiveBatch, err = fetchHivePartitionedTable(ctx, r.table, hiveFetchOptions{
+			requireExistingFiles:  true,
+			inferPartitionColumns: true,
+		})
 		if err != nil {
 			return nil, errInvalid(err.Error())
 		}
+		// Cloud BigQuery reports the partition columns as part of the table
+		// schema, so the table is created with, and returns, the merged schema.
+		r.table.Schema = hiveBatch.schema
 	}
 
 	conn := connectionFromContext(ctx).ConfigureScope(r.project.ID, r.dataset.ID)
