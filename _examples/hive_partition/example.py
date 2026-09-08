@@ -39,21 +39,25 @@ def gcs_client() -> storage.Client:
     )
 
 
-def create_events_table(client: bigquery.Client) -> None:
-    """NEWLINE_DELIMITED_JSON partitioned by dt (DATE) and country (STRING)."""
-    table = bigquery.Table(f"{PROJECT}.{DATASET}.events")
-    table.schema = [
-        bigquery.SchemaField("event_id", "INTEGER"),
-        bigquery.SchemaField("name", "STRING"),
-        bigquery.SchemaField("dt", "DATE"),
-        bigquery.SchemaField("country", "STRING"),
-    ]
+def _events_external_config() -> bigquery.ExternalConfig:
     config = bigquery.ExternalConfig("NEWLINE_DELIMITED_JSON")
     config.source_uris = [f"gs://{BUCKET}/events/*"]
     config.hive_partitioning = bigquery.HivePartitioningOptions()
     config.hive_partitioning.mode = "AUTO"
     config.hive_partitioning.source_uri_prefix = f"gs://{BUCKET}/events"
-    table.external_data_configuration = config
+    return config
+
+
+def create_events_table(client: bigquery.Client) -> None:
+    """NEWLINE_DELIMITED_JSON partitioned by dt (DATE) and country (STRING)."""
+    table = bigquery.Table(f"{PROJECT}.{DATASET}.events")
+    # dt and country are partition keys: BigQuery infers them from the object
+    # paths and appends them to the schema, so they must not be declared here.
+    table.schema = [
+        bigquery.SchemaField("event_id", "INTEGER"),
+        bigquery.SchemaField("name", "STRING"),
+    ]
+    table.external_data_configuration = _events_external_config()
     client.create_table(table, exists_ok=True)
 
 
@@ -68,8 +72,6 @@ def create_metrics_table(client: bigquery.Client) -> None:
         bigquery.SchemaField("metric_id", "INTEGER"),
         bigquery.SchemaField("metric_name", "STRING"),
         bigquery.SchemaField("value", "FLOAT"),
-        bigquery.SchemaField("dt", "DATE"),
-        bigquery.SchemaField("region", "STRING"),
     ]
     config = bigquery.ExternalConfig("CSV")
     config.source_uris = [f"gs://{BUCKET}/metrics/*"]
@@ -139,6 +141,24 @@ def main() -> int:
             {"metric_id": 2, "metric_name": "mem", "value": 0.81, "region": "eu"},
             {"metric_id": 3, "metric_name": "cpu", "value": 0.15, "region": "us"},
         ],
+    )
+
+    # Declaring a partition key is what Cloud BigQuery rejects.
+    rejected = bigquery.Table(f"{PROJECT}.{DATASET}.events_bad")
+    rejected.schema = [
+        bigquery.SchemaField("event_id", "INTEGER"),
+        bigquery.SchemaField("dt", "DATE"),
+    ]
+    rejected.external_data_configuration = _events_external_config()
+    try:
+        client.create_table(rejected)
+        declined = ""
+    except Exception as exc:  # noqa: BLE001 - the message is the assertion
+        declined = str(exc)
+    passed &= check(
+        "declaring a partition column is rejected",
+        "must not be declared in the table schema" in declined,
+        True,
     )
 
     # New objects are picked up on the next query, without recreating the table.
