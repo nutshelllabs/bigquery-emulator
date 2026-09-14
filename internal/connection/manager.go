@@ -3,8 +3,11 @@ package connection
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
+	"log"
 	"sync"
+	"time"
 
 	"github.com/goccy/go-zetasqlite"
 )
@@ -13,6 +16,9 @@ const (
 	// DefaultPoolSize is the default number of pre-initialized connections in the pool.
 	// This balances between connection reuse and resource usage.
 	DefaultPoolSize = 5
+
+	// connectionHealthCheckTimeout bounds the liveness check on pool return.
+	connectionHealthCheckTimeout = 5 * time.Second
 )
 
 type Manager struct {
@@ -42,6 +48,7 @@ func NewManager(ctx context.Context, db *sql.DB) (*Manager, error) {
 		db:        db,
 		connPool:  connPool,
 		connChan:  connChan,
+		poolSize:  poolSize,
 		txConnMap: make(map[*sql.Tx]*ManagedConnection),
 	}
 
@@ -57,6 +64,7 @@ func NewManager(ctx context.Context, db *sql.DB) (*Manager, error) {
 			stmts:                make(map[string]*sql.Stmt),
 			queries:              []string{},
 			manager:              manager,
+			index:                i,
 		}
 
 		connPool[i] = managedConnection
@@ -115,12 +123,20 @@ func (t *Tx) RollbackIfNotCommitted() error {
 	if t.committed {
 		return nil
 	}
-	return t.tx.Rollback()
+	// A cancelled request has database/sql roll back for us, so already
+	// finished means rolled back.
+	if err := t.tx.Rollback(); err != nil && !errors.Is(err, sql.ErrTxDone) {
+		return err
+	}
+	return nil
 }
 
 func (t *Tx) Commit() error {
 	defer t.unregister()
 	if err := t.tx.Commit(); err != nil {
+		if errors.Is(err, sql.ErrTxDone) {
+			return fmt.Errorf("transaction was already finished before commit, its writes were discarded: %w", err)
+		}
 		return err
 	}
 	t.committed = true
@@ -172,8 +188,10 @@ type ManagedConnection struct {
 	queries              []string
 	mu                   sync.RWMutex
 	manager              *Manager // immutable after construction, safe for concurrent reads
-	ProjectID            string
-	DatasetID            string
+	// index is this connection's slot in the manager's pool.
+	index     int
+	ProjectID string
+	DatasetID string
 }
 
 func (c *ManagedConnection) GetStmt(name string) (*sql.Stmt, error) {
@@ -252,6 +270,10 @@ func (m *Manager) GetStatement(ctx context.Context, tx *sql.Tx, name string) (*s
 }
 
 func (m *Manager) PrepareQueries(queries []string) error {
+	m.mu.Lock()
+	m.queries = append([]string{}, queries...)
+	m.mu.Unlock()
+
 	for _, conn := range m.connPool {
 		// Prepare specified SQLite queries for this connection
 		ctx := zetasqlite.WithQueryFormattingDisabled(context.Background())
@@ -266,12 +288,80 @@ func (m *Manager) PrepareQueries(queries []string) error {
 	return nil
 }
 
+// release returns conn to the pool, replacing it first if it is broken. A
+// cancelled transaction leaves its connection closed, and handing that handle
+// back out poisons the slot for the life of the process.
+func (m *Manager) release(conn *ManagedConnection) {
+	m.mu.Lock()
+	closed := m.closed
+	m.mu.Unlock()
+	if closed {
+		return
+	}
+	m.connChan <- m.usableConnection(conn)
+}
+
+// usableConnection returns conn, or a replacement for its slot if it is dead.
+func (m *Manager) usableConnection(conn *ManagedConnection) *ManagedConnection {
+	ctx, cancel := context.WithTimeout(context.Background(), connectionHealthCheckTimeout)
+	defer cancel()
+	if err := conn.zetasqliteConnection.PingContext(ctx); err == nil {
+		return conn
+	}
+
+	replacement, err := m.replaceConnection(conn)
+	if err != nil {
+		// Hand the broken one back: dropping it would shrink the pool.
+		log.Printf("failed to replace broken database connection: %v", err)
+		return conn
+	}
+	return replacement
+}
+
+func (m *Manager) replaceConnection(broken *ManagedConnection) (*ManagedConnection, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.closed {
+		return nil, fmt.Errorf("connection manager is closed")
+	}
+
+	// Mostly just releases the statements cached on it.
+	_ = broken.Close()
+
+	ctx := context.Background()
+	conn, err := m.db.Conn(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("failed to open replacement connection: %w", err)
+	}
+	replacement := &ManagedConnection{
+		zetasqliteConnection: conn,
+		stmts:                make(map[string]*sql.Stmt),
+		queries:              []string{},
+		manager:              m,
+		index:                broken.index,
+	}
+
+	// A replacement needs the same prepared statements to be usable.
+	prepareCtx := zetasqlite.WithQueryFormattingDisabled(ctx)
+	for _, query := range m.queries {
+		stmt, err := conn.PrepareContext(prepareCtx, query)
+		if err != nil {
+			_ = replacement.Close()
+			return nil, fmt.Errorf("failed to prepare statement %s on replacement connection: %w", query, err)
+		}
+		replacement.stmts[query] = stmt
+	}
+
+	if broken.index >= 0 && broken.index < len(m.connPool) {
+		m.connPool[broken.index] = replacement
+	}
+	return replacement, nil
+}
+
 func (m *Manager) WithManagedConnection(ctx context.Context, fn func(ctx context.Context, conn *ManagedConnection) error) error {
 	select {
 	case conn := <-m.connChan:
-		defer func() {
-			m.connChan <- conn
-		}()
+		defer m.release(conn)
 
 		return fn(ctx, conn)
 
@@ -316,9 +406,7 @@ func WithManagedConnection[T any](m *Manager, ctx context.Context,
 
 	select {
 	case conn := <-m.connChan:
-		defer func() {
-			m.connChan <- conn
-		}()
+		defer m.release(conn)
 
 		return fn(ctx, conn)
 
