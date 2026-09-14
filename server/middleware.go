@@ -7,7 +7,6 @@ import (
 	connection2 "github.com/goccy/bigquery-emulator/internal/connection"
 	"net/http"
 	"runtime"
-	"sync"
 	"time"
 
 	"github.com/gorilla/mux"
@@ -16,15 +15,33 @@ import (
 	"github.com/goccy/bigquery-emulator/internal/logger"
 )
 
+// sequentialAccessMiddleware runs one request at a time. A caller that gave up
+// while queued is turned away rather than run, so it cannot cancel mid
+// transaction and close the pooled connection underneath itself.
 func sequentialAccessMiddleware() func(http.Handler) http.Handler {
-	var mu sync.Mutex
+	// Channel rather than sync.Mutex so the wait can be abandoned.
+	sem := make(chan struct{}, 1)
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			mu.Lock()
-			defer mu.Unlock()
+			ctx := r.Context()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-ctx.Done():
+				writeCancelledWhileQueued(w)
+				return
+			}
+			if ctx.Err() != nil {
+				writeCancelledWhileQueued(w)
+				return
+			}
 			next.ServeHTTP(w, r)
 		})
 	}
+}
+
+func writeCancelledWhileQueued(w http.ResponseWriter) {
+	http.Error(w, "request was cancelled while queued", http.StatusServiceUnavailable)
 }
 
 func recoveryMiddleware(s *Server) func(http.Handler) http.Handler {
@@ -172,14 +189,18 @@ func withConnectionMiddleware() func(http.Handler) http.Handler {
 			ctx := r.Context()
 
 			server := serverFromContext(ctx)
-			err := server.connMgr.WithManagedConnection(ctx, func(ctx context.Context, conn *connection2.ManagedConnection) error {
-				ctx = withConnection(ctx, conn)
+			// Acquiring still honours cancellation; the handler does not.
+			err := server.connMgr.WithManagedConnection(ctx, func(connCtx context.Context, conn *connection2.ManagedConnection) error {
+				// Cancelling mid transaction closes the connection, and with
+				// requests serialized there is nothing to reclaim by bailing
+				// out early. Self-imposed deadlines still apply.
+				handlerCtx := withConnection(context.WithoutCancel(connCtx), conn)
 
 				next.ServeHTTP(
 					w,
-					r.WithContext(ctx),
+					r.WithContext(handlerCtx),
 				)
-				
+
 				return nil
 			})
 			if err != nil {
@@ -229,7 +250,8 @@ func withDatasetMiddleware() func(http.Handler) http.Handler {
 				project := projectFromContext(ctx)
 				dataset, err := project.Dataset(ctx, datasetID)
 				if err != nil {
-					errorResponse(ctx, w, errNotFound(fmt.Sprintf("%s", err)))
+					// A failed lookup is not a missing dataset.
+					errorResponse(ctx, w, errInternalError(fmt.Sprintf("failed to find dataset %s: %s", datasetID, err)))
 					return
 				}
 				if dataset == nil {

@@ -113,8 +113,25 @@ func New(storage Storage) (*Server, error) {
 	r.Use(withTableMiddleware())
 	r.Use(withModelMiddleware())
 	r.Use(withRoutineMiddleware())
-	server.Handler = r
+	server.Handler = withHealthCheck(r)
 	return server, nil
+}
+
+// HealthCheckPath answers liveness probes without taking the serialization lock
+// or a database connection. Point container health checks here rather than at a
+// real API endpoint, which queues behind running queries.
+const HealthCheckPath = "/healthz"
+
+func withHealthCheck(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == HealthCheckPath {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"status":"ok"}`))
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 func (s *Server) Close() error {
