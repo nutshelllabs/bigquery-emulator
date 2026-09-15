@@ -3652,6 +3652,125 @@ func TestExportToGCS(t *testing.T) {
 	})
 }
 
+// EXPORT DATA is accepted on jobs.insert without a jobReference, and the
+// wildcard in the destination names a shard the way BigQuery does. Both used to
+// fail: the missing reference panicked, and the wildcard was deleted, leaving a
+// file called ".json".
+func TestExportDataStatementToGCS(t *testing.T) {
+	const (
+		projectID  = "test"
+		datasetID  = "dataset1"
+		publicHost = "127.0.0.1"
+		bucketName = "test-export-data-bucket"
+	)
+
+	ctx := context.Background()
+	bqServer, err := server.New(server.TempStorage)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := bqServer.SetProject(projectID); err != nil {
+		t.Fatal(err)
+	}
+
+	storageServer, err := fakestorage.NewServerWithOptions(fakestorage.Options{
+		InitialObjects: []fakestorage.Object{
+			{
+				ObjectAttrs: fakestorage.ObjectAttrs{BucketName: bucketName, Name: "seed"},
+				Content:     []byte("seed"),
+			},
+		},
+		PublicHost: publicHost,
+		Scheme:     "http",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	testServer := bqServer.TestServer()
+	u, err := url.Parse(storageServer.URL())
+	if err != nil {
+		t.Fatal(err)
+	}
+	storageEmulatorHost := fmt.Sprintf("http://%s:%s", publicHost, u.Port())
+	t.Setenv("STORAGE_EMULATOR_HOST", storageEmulatorHost)
+
+	defer func() {
+		testServer.Close()
+		bqServer.Stop(ctx)
+		storageServer.Stop()
+	}()
+
+	client, err := bigquery.NewClient(ctx, projectID, option.WithEndpoint(testServer.URL), option.WithoutAuthentication())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	if err := client.Dataset(datasetID).Create(ctx, &bigquery.DatasetMetadata{}); err != nil {
+		t.Fatal(err)
+	}
+
+	query := fmt.Sprintf(`EXPORT DATA OPTIONS(uri='gs://%s/out/*.json', format='JSON', overwrite=true) AS
+SELECT 7 AS int_col, TRUE AS bool_col, JSON '{"a":[1,2]}' AS json_col, CAST(NULL AS INT64) AS null_col`, bucketName)
+
+	// Deliberately no jobReference: it is optional on jobs.insert.
+	body, err := json.Marshal(map[string]interface{}{
+		"configuration": map[string]interface{}{
+			"query": map[string]interface{}{"query": query, "useLegacySql": false},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := http.Post(
+		fmt.Sprintf("%s/bigquery/v2/projects/%s/jobs", testServer.URL, projectID),
+		"application/json",
+		bytes.NewReader(body),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		payload, _ := io.ReadAll(res.Body)
+		t.Fatalf("got status %d, want %d: %s", res.StatusCode, http.StatusOK, payload)
+	}
+	var job bigqueryv2.Job
+	if err := json.NewDecoder(res.Body).Decode(&job); err != nil {
+		t.Fatal(err)
+	}
+	if job.JobReference == nil || job.JobReference.JobId == "" {
+		t.Fatal("expected the emulator to assign a job id")
+	}
+
+	storageClient, err := storage.NewClient(ctx,
+		option.WithEndpoint(fmt.Sprintf("%s/storage/v1/", storageEmulatorHost)),
+		option.WithoutAuthentication(),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer storageClient.Close()
+
+	// BigQuery substitutes the wildcard with a shard number.
+	reader, err := storageClient.Bucket(bucketName).Object("out/000000000000.json").NewReader(ctx)
+	if err != nil {
+		t.Fatalf("expected the export at out/000000000000.json: %v", err)
+	}
+	defer reader.Close()
+	content, err := io.ReadAll(reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// INT64 stays a string, BOOL is native, JSON is embedded, NULL is dropped,
+	// and fields keep schema order.
+	want := `{"int_col":"7","bool_col":true,"json_col":{"a":[1,2]}}` + "\n"
+	if got := string(content); got != want {
+		t.Errorf("\n got: %s\nwant: %s", got, want)
+	}
+}
+
 func TestQueryWithNamedParams(t *testing.T) {
 	const (
 		projectID = "test"

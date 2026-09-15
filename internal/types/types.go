@@ -1,6 +1,8 @@
 package types
 
 import (
+	"bytes"
+	"encoding/json"
 	"fmt"
 	"github.com/apache/arrow-go/v18/arrow/array"
 	"github.com/goccy/bigquery-emulator/types"
@@ -66,6 +68,91 @@ func (r *TableRow) Data() (map[string]interface{}, error) {
 		rowMap[cell.Name] = v
 	}
 	return rowMap, nil
+}
+
+// JSONObject is a JSON object that keeps its fields in schema order, the way
+// BigQuery writes an exported row. A Go map would sort them alphabetically.
+type JSONObject struct {
+	keys   []string
+	values []interface{}
+}
+
+func (o *JSONObject) MarshalJSON() ([]byte, error) {
+	var buf bytes.Buffer
+	buf.WriteByte('{')
+	for i, key := range o.keys {
+		if i > 0 {
+			buf.WriteByte(',')
+		}
+		encodedKey, err := json.Marshal(key)
+		if err != nil {
+			return nil, err
+		}
+		buf.Write(encodedKey)
+		buf.WriteByte(':')
+		encodedValue, err := json.Marshal(o.values[i])
+		if err != nil {
+			return nil, err
+		}
+		buf.Write(encodedValue)
+	}
+	buf.WriteByte('}')
+	return buf.Bytes(), nil
+}
+
+// JSONValue converts a row into what BigQuery writes when exporting to JSON.
+// Data() cannot do this: it has no schema, so every scalar stays a string and
+// a JSON column comes out quoted.
+func (r *TableRow) JSONValue(fields []*bigqueryv2.TableFieldSchema) (*JSONObject, error) {
+	fieldByName := make(map[string]*bigqueryv2.TableFieldSchema, len(fields))
+	for _, field := range fields {
+		fieldByName[field.Name] = field
+	}
+
+	obj := &JSONObject{}
+	for _, cell := range r.F {
+		field, ok := fieldByName[cell.Name]
+		if !ok {
+			return nil, fmt.Errorf("field %q not found in schema", cell.Name)
+		}
+		v, err := cell.JSONValue(field)
+		if err != nil {
+			return nil, err
+		}
+		// BigQuery leaves NULL columns out of the exported object entirely.
+		if v == nil {
+			continue
+		}
+		obj.keys = append(obj.keys, cell.Name)
+		obj.values = append(obj.values, v)
+	}
+	return obj, nil
+}
+
+func (c *TableCell) JSONValue(field *bigqueryv2.TableFieldSchema) (interface{}, error) {
+	switch v := c.V.(type) {
+	case TableRow:
+		return v.JSONValue(field.Fields)
+	case []*TableCell:
+		ret := make([]interface{}, 0, len(v))
+		for _, elem := range v {
+			value, err := elem.JSONValue(field)
+			if err != nil {
+				return nil, err
+			}
+			ret = append(ret, value)
+		}
+		return ret, nil
+	default:
+		if v == nil {
+			return nil, nil
+		}
+		text, ok := v.(string)
+		if !ok {
+			return nil, fmt.Errorf("failed to cast to string from %v", v)
+		}
+		return types.JSONExportValue(field, text)
+	}
 }
 
 func (r *TableRow) AVROValue(fields []*types.AVROFieldSchema) (map[string]interface{}, error) {
