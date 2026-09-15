@@ -1631,6 +1631,17 @@ func (h *jobsInsertHandler) importFromGCSObject(ctx context.Context, r *jobsInse
 	return nil
 }
 
+// exportShardSuffix is the shard number BigQuery substitutes for the wildcard
+// in an export destination. The emulator writes a single file, so it is always
+// the first shard.
+const exportShardSuffix = "000000000000"
+
+// expandExportShardURI replaces the wildcard in an export destination the way
+// BigQuery does: gs://b/out/*.json becomes gs://b/out/000000000000.json.
+func expandExportShardURI(uri string) string {
+	return strings.Replace(uri, "*", exportShardSuffix, 1)
+}
+
 func (h *jobsInsertHandler) exportToGCS(ctx context.Context, r *jobsInsertRequest) (*bigqueryv2.Job, error) {
 	var opts []option.ClientOption
 	if host := os.Getenv(gcsEmulatorHostEnvName); host != "" {
@@ -1670,7 +1681,7 @@ func (h *jobsInsertHandler) exportToGCS(ctx context.Context, r *jobsInsertReques
 		if !strings.HasPrefix(uri, gcsURIPrefix) {
 			return nil, fmt.Errorf("destination uri must start with gs://")
 		}
-		uri = strings.TrimPrefix(uri, gcsURIPrefix)
+		uri = strings.TrimPrefix(expandExportShardURI(uri), gcsURIPrefix)
 		paths := strings.Split(uri, "/")
 		if len(paths) < 2 {
 			return nil, fmt.Errorf("unexpected gcs uri format %s", uri)
@@ -1792,9 +1803,17 @@ func (h *jobsInsertHandler) exportToGCSWithObject(ctx context.Context, response 
 		}
 	case "JSON", "NEWLINE_DELIMITED_JSON":
 		writer.ContentType = "application/json"
+		hasSchema := response.Schema != nil && len(response.Schema.Fields) > 0
 		enc := json.NewEncoder(writer)
 		for _, row := range response.Rows {
-			data, err := row.Data()
+			var data interface{}
+			var err error
+			// Data() has no schema, so it cannot type the values.
+			if hasSchema {
+				data, err = row.JSONValue(response.Schema.Fields)
+			} else {
+				data, err = row.Data()
+			}
 			if err != nil {
 				return fmt.Errorf("failed to get data from table row: %w", err)
 			}
@@ -1972,6 +1991,14 @@ func (h *jobsInsertHandler) Handle(ctx context.Context, r *jobsInsertRequest) (*
 	if job.Configuration == nil {
 		return nil, fmt.Errorf("unspecified job configuration")
 	}
+	// jobReference is optional on jobs.insert, so assign an id rather than
+	// dereferencing a nil reference further down.
+	if job.JobReference == nil {
+		job.JobReference = &bigqueryv2.JobReference{ProjectId: r.project.ID}
+	}
+	if job.JobReference.JobId == "" {
+		job.JobReference.JobId = randomID()
+	}
 	if job.Configuration.Query == nil {
 		if job.Configuration.Load != nil && len(job.Configuration.Load.SourceUris) != 0 {
 			// load from google cloud storage
@@ -2037,7 +2064,7 @@ func (h *jobsInsertHandler) Handle(ctx context.Context, r *jobsInsertRequest) (*
 		// Extract uri parameter
 		uriRe := regexp.MustCompile(`uri='([^']+)'`)
 		if uriMatches := uriRe.FindStringSubmatch(options); len(uriMatches) > 1 {
-			uri = strings.ReplaceAll(uriMatches[1], "*", "")
+			uri = expandExportShardURI(uriMatches[1])
 			logger.Logger(ctx).Info("Extracted uri", zap.String("uri", uri))
 		}
 
@@ -2144,9 +2171,6 @@ func (h *jobsInsertHandler) Handle(ctx context.Context, r *jobsInsertRequest) (*
 	}
 
 	endTime := time.Now()
-	if job.JobReference.JobId == "" {
-		job.JobReference.JobId = randomID() // generate job id
-	}
 	if jobErr == nil {
 		if hasDestinationTable {
 			// insert results to destination table
